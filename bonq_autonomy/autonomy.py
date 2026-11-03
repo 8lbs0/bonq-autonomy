@@ -8,7 +8,7 @@ import time
 from collections import deque
 from pathlib import Path
 
-from . import guards
+from . import guards, mapview
 from .fsm import Context, StateMachine, Transition
 from .states import all_states
 from .vision import vision_age
@@ -32,6 +32,9 @@ class Autonomy:
         self.ctx = Context(vehicle, vision, mission, log=self.event)
         self.sm = StateMachine(all_states(), "IDLE", self.ctx, guards.ALL, on_transition=self._on_transition)
         self._next_telemetry = 0.0
+        self.trail: deque = deque(maxlen=900)      # [lat, lon] at 2 Hz, for the map
+        self._next_trail = 0.0
+        self.extra_status = None                   # optional callable -> dict (the simulator's ground truth)
 
     # ---- logging -----------------------------------------------------------------------------
 
@@ -65,6 +68,10 @@ class Autonomy:
             self.event("ignored", request=self.ctx.request)
             self.ctx.request = None
         now = time.monotonic()
+        t = self.vehicle.tel
+        if now >= self._next_trail and t.lat is not None and t.armed:
+            self._next_trail = now + 0.5
+            self.trail.append([round(t.lat, 7), round(t.lon, 7)])
         if self._log and now >= self._next_telemetry:
             self._next_telemetry = now + 0.5
             t = self.vehicle.tel
@@ -106,4 +113,7 @@ class Autonomy:
             "telemetry": {k: v for k, v in t.as_dict().items() if k not in ("t_heartbeat", "t_position", "t_rangefinder")}
                          | {"link_age_s": round(now - t.t_heartbeat, 1)},
             "history": list(self.sm.history)[-15:],
+            "geometry": mapview.geometry(self),
+            "map": mapview.live(self),
+            "sim": self.extra_status() if self.extra_status else None,
         }

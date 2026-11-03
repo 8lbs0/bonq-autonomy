@@ -18,6 +18,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from . import geo
 from . import mission as mission_mod
 
 
@@ -91,12 +92,13 @@ def cmd_mav(args):
         v.close()
 
 
-def _serve_and_run(auto, args, stop: threading.Event, until=None):
+def _serve_and_run(auto, args, stop: threading.Event, until=None, actions=None):
     if args.port:
         from .control import serve
 
-        serve(auto, port=args.port, token=args.token)
-        print(f"operator page: http://{socket.gethostname()}.local:{args.port}/", flush=True)
+        serve(auto, port=args.port, token=args.token, actions=actions)
+        print(f"operator page: http://localhost:{args.port}/  (other machines: http://{socket.gethostname()}.local:{args.port}/)",
+              flush=True)
     auto.run(stop, until=until)
 
 
@@ -162,6 +164,25 @@ def cmd_sim(args):
     print(f"sim: home {home}, target {target}, decoys {len(decoys)}, speedup x{args.speedup}"
           + (f", log {log}" if log else ""), flush=True)
 
+    def sim_status():
+        est = auto.ctx.data.get("target")
+        err = geo.distance_m(*target, est["lat"], est["lon"]) if target and est else None
+        return {"truth": sim.truth(), "target": target, "decoys": decoys, "speedup": args.speedup,
+                "target_error_m": err, "camera_on": sim_vision.enabled}
+
+    def toggle_camera():
+        sim_vision.enabled = not sim_vision.enabled
+
+    auto.extra_status = sim_status
+    actions = {"gps_glitch": ("GPS glitch (60 m)", lambda: sim.gps_glitch(60.0)),
+               "gps_ok": ("GPS normal", lambda: sim.gps_glitch(0.0)),
+               "battery_low": ("Battery to 20%", lambda: sim.set_battery(20)),
+               "link_drop": ("Drop FC link 5 s", lambda: sim.drop_link(5.0)),
+               "pilot_loiter": ("Pilot: LOITER", lambda: sim.pilot_set_mode("LOITER")),
+               "pilot_land": ("Pilot: LAND", lambda: sim.pilot_set_mode("LAND")),
+               "camera": ("Camera on / off", toggle_camera),
+               "respawn": ("Respawn at home", sim.respawn)}
+
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     flags = {"started": False, "left_idle": False}
@@ -175,13 +196,12 @@ def cmd_sim(args):
         return a.sm.name == "DONE" or (flags["left_idle"] and a.sm.name == "IDLE")
 
     try:
-        _serve_and_run(auto, args, stop, until=until if args.autostart else None)
+        _serve_and_run(auto, args, stop, until=until if args.autostart else None, actions=actions)
     finally:
         st = auto.status()
         result = {"final_state": st["state"], "reason": st["reason"], "target": st["target"], **st["result"],
                   "sim_seconds": round(time.monotonic() - t0, 1)}
         if target and st["target"]:
-            from . import geo
             result["target_error_m"] = round(geo.distance_m(*target, st["target"]["lat"], st["target"]["lon"]), 2)
         print(json.dumps(result, indent=1))
         for x in (vision, sim_vision):

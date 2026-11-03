@@ -219,3 +219,29 @@ def test_bad_mission_is_refused(flight):
     time.sleep(1.0)
     assert f.auto.sm.name == "IDLE" and not f.sim.truth()["armed"]
     assert any("outside the fence" in p for p in f.auto.ctx.data["last_error"])
+
+
+def test_operator_page_and_map(flight):
+    import json
+    import urllib.request
+
+    from bonq_autonomy.control import serve
+
+    f = flight(_mission("payload"), decoys=[DECOY])
+    hits = []
+    srv = serve(f.auto, host="127.0.0.1", port=0, actions={"probe": ("Probe", lambda: hits.append(1))})
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    f.auto.extra_status = lambda: {"truth": f.sim.truth(), "target": TARGET, "decoys": [DECOY], "speedup": SPEEDUP}
+    try:
+        assert b"BONQ autonomy" in urllib.request.urlopen(base + "/").read()
+        post = lambda path: urllib.request.urlopen(urllib.request.Request(base + path, method="POST")).read()
+        assert post("/sim/probe") == b"injected" and hits == [1]
+        assert post("/cmd/start") == b"queued"
+        f.wait_state("TARGET_SEARCH", 40)
+        assert f.wait(lambda x: json.loads(urllib.request.urlopen(base + "/status").read())["map"]["footprint"], 5)
+        st = json.loads(urllib.request.urlopen(base + "/status").read())
+        assert len(st["geometry"]["fence"]) == 4 and len(st["geometry"]["search"]) == 5
+        assert st["map"]["trail"] and st["map"]["aircraft"]["armed"]
+        assert st["sim"]["actions"] == [["probe", "Probe"]]
+    finally:
+        srv.shutdown()

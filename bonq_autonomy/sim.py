@@ -104,6 +104,15 @@ class SimVehicle:
     def set_battery(self, pct: float):
         self.battery = pct
 
+    def respawn(self):
+        """Back on the ground at home with a full battery and clean GPS (only while disarmed)."""
+        with self._lock:
+            if self.armed:
+                return
+            self.lat, self.lon, self.alt = self.home[0], self.home[1], 0.0
+            self.vn = self.ve = self.vd = self.yaw = 0.0
+            self.battery, self.gps_offset, self.mode = 100.0, (0.0, 0.0), "STABILIZE"
+
     # ---- loop --------------------------------------------------------------------------------
 
     def _loop(self):

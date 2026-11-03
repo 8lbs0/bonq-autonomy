@@ -15,6 +15,7 @@ from the transmitter, we notice and stop commanding (PILOT_OVERRIDE).
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass
 
 from . import geo
@@ -119,6 +120,7 @@ def new_fixes(ctx: Context, state) -> list[Fix]:
         f = locate(ctx, frame, s)
         if f and plausible(ctx, f) and not ruled_out(ctx, f):
             out.append(f)
+    ctx.data.setdefault("fix_log", deque(maxlen=300)).extend(out)   # for the operator map
     return out
 
 

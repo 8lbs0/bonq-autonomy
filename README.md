@@ -17,7 +17,8 @@ bonq_autonomy/
                 PAYLOAD_DROP STRIKE RETURN_HOME LAND FAILSAFE PILOT_OVERRIDE DONE
   guards.py     operator abort, FC link, pilot override, GNSS sanity, geofence, battery, vision
   autonomy.py   tick loop, flight log (JSONL), status
-  control.py    operator page :8081 (Start / Abort / Land / Reset)
+  control.py    operator page :8081: live map + Start / Abort / Land / Reset (+ sim fault buttons)
+  mapview.py    what the map draws: fence, route, search points, trail, camera footprint, fixes
   sim.py        fake ArduCopter over real MAVLink + fake camera, for end-to-end tests
 missions/       example missions (placeholder field - replace the coordinates)
 ```
@@ -27,7 +28,7 @@ pip install -e ".[dev]"
 
 bonq-auto check missions/sim_payload.yaml                       # validate a mission
 bonq-auto sim missions/sim_payload.yaml --autostart             # fly it in the simulator
-bonq-auto sim missions/sim_payload.yaml --port 8081             # ...and press Start on http://localhost:8081
+bonq-auto sim missions/sim_payload.yaml                         # GUI: open http://localhost:8081, press Start
 python -m pytest                                                # unit tests + simulated flights
 
 # on the Pi (FC on UART0, bonq-vision run ... --publish 127.0.0.1:14600)
