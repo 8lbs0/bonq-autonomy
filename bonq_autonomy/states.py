@@ -187,6 +187,7 @@ class Preflight(State):
             v.request_home()
         c = dict(self.static)
         c["fc_link"] = now - t.t_heartbeat < m.failsafe.link_timeout_s
+        c["telemetry_fresh"] = now - t.t_position < 1.5
         c["disarmed"] = not t.armed
         c["gps"] = t.gps_fix >= 3 and t.sats >= m.failsafe.min_sats
         c["ekf"] = t.ekf_ok is not False

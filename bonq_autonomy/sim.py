@@ -66,6 +66,7 @@ class SimVehicle:
         self.gps_fix, self.sats = 3, 14
         self.gps_offset = (0.0, 0.0)
         self.link_down_until = 0.0
+        self.streaming = True     # False after reboot() until someone sends SET_MESSAGE_INTERVAL
         self._upload = None
         self._peer = (1, 191)
         self._t0 = time.monotonic()
@@ -100,6 +101,10 @@ class SimVehicle:
 
     def drop_link(self, seconds: float):
         self.link_down_until = time.monotonic() + seconds
+
+    def reboot(self):
+        """Like an FC brown-out: heartbeats resume at once, telemetry streams only when requested again."""
+        self.streaming = False
 
     def set_battery(self, pct: float):
         self.battery = pct
@@ -240,6 +245,7 @@ class SimVehicle:
             self.speed = m.param2 if m.param2 > 0 else self.speed
             self._ack(c, OK)
         elif c == ml.MAV_CMD_SET_MESSAGE_INTERVAL:
+            self.streaming = True
             self._ack(c, OK)
         elif c in (ml.MAV_CMD_REQUEST_MESSAGE, ml.MAV_CMD_GET_HOME_POSITION):
             self._send_home()
@@ -352,6 +358,8 @@ class SimVehicle:
             base = ml.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED | (ml.MAV_MODE_FLAG_SAFETY_ARMED if self.armed else 0)
             mav.heartbeat_send(ml.MAV_TYPE_QUADROTOR, ml.MAV_AUTOPILOT_ARDUPILOTMEGA, base, MODES[self.mode],
                                ml.MAV_STATE_ACTIVE if self.armed else ml.MAV_STATE_STANDBY)
+        if not self.streaming:
+            return
         if self._due("pos", 10, now):
             hdg = int(math.degrees(self.yaw) % 360 * 100)
             k = 100 * self.speedup
@@ -381,6 +389,20 @@ class SimVehicle:
             mav.mission_current_send(self.mission_seq)
         if self._due("home", 0.2, now):
             self._send_home()
+
+
+class TelemetryTruth:
+    """Lets SimVision run against a real autopilot (ArduPilot SITL): the 'true' pose is whatever
+    the FC reports. Same interface as SimVehicle.truth()."""
+
+    def __init__(self, vehicle):
+        self.vehicle = vehicle
+
+    def truth(self) -> dict:
+        t = self.vehicle.tel
+        return {"lat": t.lat if t.lat is not None else 0.0, "lon": t.lon if t.lon is not None else 0.0,
+                "alt": t.alt_rel or 0.0, "roll": t.roll, "pitch": t.pitch, "yaw": t.yaw, "armed": t.armed,
+                "mode": t.mode}
 
 
 class SimVision(VisionSource):

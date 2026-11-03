@@ -245,3 +245,23 @@ def test_operator_page_and_map(flight):
         assert st["sim"]["actions"] == [["probe", "Probe"]]
     finally:
         srv.shutdown()
+
+
+def test_fc_reboot_telemetry_recovers(flight):
+    """Seen with ArduPilot SITL: after an FC restart heartbeats return but telemetry streams don't
+    until they are requested again."""
+    f = flight(_mission("waypoints"))
+    assert f.wait(lambda x: time.monotonic() - x.v.tel.t_position < 0.5, 5)
+    f.sim.reboot()
+    assert f.wait(lambda x: time.monotonic() - x.v.tel.t_position > 2.0, 5)      # frozen...
+    assert f.wait(lambda x: time.monotonic() - x.v.tel.t_position < 0.5, 10)     # ...then recovered
+
+
+def test_stale_telemetry_in_flight_is_a_failsafe(flight):
+    f = flight(_mission("waypoints"))
+    f.start()
+    f.wait_state("NAV_WAYPOINTS", 30)
+    f.sim.reboot()
+    f.v._t_streams = time.monotonic() + 60          # suppress the automatic re-request for this test
+    f.wait_state("FAILSAFE", 8)
+    assert f.auto.sm.reason == "FC position telemetry stopped"

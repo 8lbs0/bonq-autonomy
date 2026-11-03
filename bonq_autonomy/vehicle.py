@@ -35,6 +35,7 @@ class Telemetry:
     gps_jump_m: float = 0.0               # last raw-fix step not explained by the reported velocity (R-18)
     gps_bad_packets: int = 0              # raw fixes rejected as malformed
     rangefinder_m: float | None = None    # downward rangefinder (LiDAR), raw distance
+    rangefinder_max_m: float | None = None
     t_rangefinder: float = 0.0
     battery_pct: float | None = None
     voltage: float | None = None
@@ -50,8 +51,13 @@ class Telemetry:
         return math.hypot(self.vn, self.ve)
 
     def agl(self, now: float, max_age: float = 0.5) -> float | None:
-        """Height above ground: rangefinder (tilt-corrected) when fresh, else altitude above home."""
-        if self.rangefinder_m is not None and now - self.t_rangefinder < max_age:
+        """Height above ground: rangefinder (tilt-corrected) when fresh and plausible, else altitude
+        above home. A reading is not trusted while the EKF puts us well above the sensor's range
+        (the TF-Luna reaches ~8 m), so a stuck or saturated LiDAR can't shrink the world."""
+        fresh = self.rangefinder_m is not None and now - self.t_rangefinder < max_age
+        above_range = (self.alt_rel is not None and self.rangefinder_max_m is not None
+                       and self.alt_rel > 1.2 * self.rangefinder_max_m)
+        if fresh and not above_range:
             return self.rangefinder_m * math.cos(self.roll) * math.cos(self.pitch)
         return self.alt_rel
 

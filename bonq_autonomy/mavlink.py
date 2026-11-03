@@ -58,6 +58,7 @@ class MavVehicle(Vehicle):
         self._sub_lock = threading.Lock()
         self._tx_lock = threading.Lock()
         self._last_raw_fix = None
+        self._t_streams = 0.0
         self._stop = threading.Event()
         self._threads = [threading.Thread(target=self._rx_loop, daemon=True, name="mav-rx"),
                          threading.Thread(target=self._hb_loop, daemon=True, name="mav-hb")]
@@ -82,6 +83,7 @@ class MavVehicle(Vehicle):
         return True
 
     def request_streams(self):
+        self._t_streams = time.monotonic()
         for name, hz in self.STREAMS_HZ.items():
             msg_id = getattr(ml, f"MAVLINK_MSG_ID_{name}")
             self.command(ml.MAV_CMD_SET_MESSAGE_INTERVAL, msg_id, 1e6 / hz, timeout=0.5, retries=1)
@@ -142,8 +144,12 @@ class MavVehicle(Vehicle):
             tel.battery_pct = m.battery_remaining if m.battery_remaining >= 0 else None
             tel.voltage = m.voltage_battery / 1000 if m.voltage_battery != 65535 else None
         elif t == "DISTANCE_SENSOR":
-            if m.orientation == ml.MAV_SENSOR_ROTATION_PITCH_270 and m.min_distance <= m.current_distance <= m.max_distance:
-                tel.rangefinder_m, tel.t_rangefinder = m.current_distance / 100, now
+            # Out of range high, ArduPilot keeps reporting just under max_distance (seen in SITL:
+            # 7.89 m of 8 m while at 30 m) - treat the top 5% of the range as "no reading".
+            if m.orientation == ml.MAV_SENSOR_ROTATION_PITCH_270:
+                tel.rangefinder_max_m = m.max_distance / 100
+                if m.min_distance <= m.current_distance <= 0.95 * m.max_distance:
+                    tel.rangefinder_m, tel.t_rangefinder = m.current_distance / 100, now
         elif t == "HOME_POSITION":
             tel.home = (m.latitude / 1e7, m.longitude / 1e7, m.altitude / 1000)
         elif t == "EXTENDED_SYS_STATE":
@@ -202,6 +208,14 @@ class MavVehicle(Vehicle):
                                                           0, 0, ml.MAV_STATE_ACTIVE))
             except OSError:
                 pass
+            # An FC that rebooted (brown-out, or SITL restarted) keeps sending heartbeats but has
+            # forgotten our SET_MESSAGE_INTERVAL requests: telemetry silently freezes. Ask again.
+            now = time.monotonic()
+            if (self._t_streams and self.connected and now - self.tel.t_position > 2.0
+                    and now - self._t_streams > 5.0):
+                self.log("mavlink", telemetry="stale, re-requesting streams")
+                self.request_streams()
+                self.request_home()
 
     def _ts(self):
         return self.target_system or 1, self.target_component

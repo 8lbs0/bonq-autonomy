@@ -194,3 +194,12 @@ def test_fsm_timeout_to_unknown_state_raises():
     now[0] = 6.0
     with pytest.raises(KeyError):
         sm.tick()
+
+
+def test_agl_ignores_rangefinder_beyond_its_range():
+    from bonq_autonomy.vehicle import Telemetry
+    t = Telemetry(alt_rel=30.0, rangefinder_m=7.6, rangefinder_max_m=8.0, t_rangefinder=10.0)
+    assert t.agl(10.1) == 30.0                       # EKF says 30 m: the 8 m LiDAR can't be right
+    t.alt_rel = 6.0
+    assert t.agl(10.1) == pytest.approx(7.6)         # within range: LiDAR wins
+    assert t.agl(11.0) == 6.0                        # stale: fall back

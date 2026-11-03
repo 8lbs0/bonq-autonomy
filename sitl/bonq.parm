@@ -1,0 +1,6 @@
+# BONQ-specific parameters on top of ArduPilot's SITL copter defaults
+SERVO9_FUNCTION 0      # payload release output, driven by DO_SET_SERVO from autonomy
+RNGFND1_TYPE 100       # simulated downward rangefinder (stands in for the TF-Luna)
+RNGFND1_ORIENT 25
+RNGFND1_MAX 8          # TF-Luna: ~8 m max
+RNGFND1_MIN 0.2

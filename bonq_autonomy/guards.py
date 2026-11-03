@@ -34,11 +34,15 @@ def operator(ctx: Context, st: State) -> Transition | None:
 
 
 def fc_link(ctx: Context, st: State) -> Transition | None:
-    t, f = ctx.vehicle.tel, ctx.mission.failsafe
-    if st.airborne and ctx.now() - t.t_heartbeat > f.link_timeout_s:
+    t, f, now = ctx.vehicle.tel, ctx.mission.failsafe, ctx.now()
+    if not st.airborne:
+        return None
+    if now - t.t_heartbeat > f.link_timeout_s:
         # FAILSAFE keeps re-sending its mode until the link returns; meanwhile the FC's own
         # failsafes (RC / GCS loss) are what protect the aircraft.
         return Transition("FAILSAFE", "lost the FC link", {"action": f.action})
+    if now - t.t_position > f.link_timeout_s:
+        return Transition("FAILSAFE", "FC position telemetry stopped", {"action": f.action})
     return None
 
 

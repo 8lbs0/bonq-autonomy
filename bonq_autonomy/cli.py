@@ -115,8 +115,16 @@ def cmd_run(args):
     print(f"waiting for the FC on {args.connect} ...", flush=True)
     if not v.wait_connected(args.wait):
         sys.exit("no heartbeat from the FC")
-    vision = UdpVision(port=args.vision_port) if m.needs_target else None
+    if m.needs_target and args.sim_vision:
+        from .sim import SimVision, TelemetryTruth
+
+        target = m.sim.target or m.search.center
+        vision = SimVision(TelemetryTruth(v), target, cam_pitch_deg=m.camera_pitch_deg, decoys=list(m.sim.decoys))
+        print(f"simulated camera: target {target}, decoys {len(m.sim.decoys)}", flush=True)
+    else:
+        vision = UdpVision(port=args.vision_port) if m.needs_target else None
     auto = Autonomy(v, vision, m, log_path=log, echo=_printer(time.monotonic()))
+    v.log = auto.event
     print(f"logging to {log}", flush=True)
 
     stop = threading.Event()
@@ -161,6 +169,7 @@ def cmd_sim(args):
     log = Path(args.log_dir) / f"sim_{datetime.now():%Y%m%d_%H%M%S}.jsonl" if args.log_dir else None
     t0 = time.monotonic()
     auto = Autonomy(v, vision, m, log_path=log, echo=_printer(t0))
+    v.log = auto.event
     print(f"sim: home {home}, target {target}, decoys {len(decoys)}, speedup x{args.speedup}"
           + (f", log {log}" if log else ""), flush=True)
 
@@ -241,6 +250,8 @@ def main(argv=None):
     run_args(p)
     link_args(p)
     p.add_argument("--vision-port", type=int, default=14600, help="UDP port bonq-vision publishes to")
+    p.add_argument("--sim-vision", action="store_true",
+                   help="simulated camera instead of bonq-vision (for ArduPilot SITL): target from the mission's sim: section")
     p.add_argument("--log-dir", default="data/flights")
     p.set_defaults(fn=cmd_run)
 
