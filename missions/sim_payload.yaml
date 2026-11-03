@@ -1,0 +1,41 @@
+# Payload delivery: fly to the approximate target location, find the red circle, drop over it,
+# come home. PLACEHOLDER FIELD - replace every coordinate before flying.
+kind: payload
+name: sim payload drop
+takeoff_alt_m: 15
+cruise_alt_m: 30
+cruise_speed_ms: 8
+camera_pitch_deg: 45          # camera mount, degrees below the nose (measure it on the airframe)
+waypoints: []                 # optional route before the search area
+search:
+  center: [32.781349, -117.068395]   # approximate target location from the organisers
+  alt_m: 30
+  spin_rate_dps: 20
+  relocate_m: 25
+  max_relocations: 4
+  timeout_s: 300
+target:
+  diameter_m: 1.0
+  confirm_hits: 5
+  window_s: 3.0
+  max_spread_m: 4.0
+  approach_alt_m: 20
+payload:
+  drop_alt_m: 10
+  servo: 9                    # FC output; set SERVO9_FUNCTION = 0 so DO_SET_SERVO controls it
+  release_pwm: 1900
+  hold_pwm: 1100
+  settle_s: 2.0
+end: RTL
+fence:
+  polygon:
+    - [32.777302, -117.073209]
+    - [32.782698, -117.073209]
+    - [32.782698, -117.066791]
+    - [32.777302, -117.066791]
+  max_alt_m: 60
+sim:
+  home: [32.7800, -117.0700]
+  target: [32.781412, -117.068460]   # the true target, ~9 m from search.center
+  decoys:
+    - [32.781259, -117.068182]       # a red non-circle (tarp, vehicle) 30 m away

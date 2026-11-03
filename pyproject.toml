@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bonq-autonomy"
+version = "0.1.0"
+description = "Mission autonomy for the BONQ UAS: state machine + MAVLink link to ArduPilot (Raspberry Pi 5)"
+requires-python = ">=3.11"
+# Deliberately light: no OpenCV / NumPy. Detections arrive from bonq-vision over UDP.
+dependencies = ["pymavlink>=2.4.40", "pyyaml"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+bonq-auto = "bonq_autonomy.cli:main"
+
+[tool.setuptools]
+packages = ["bonq_autonomy"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

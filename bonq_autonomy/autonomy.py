@@ -1,0 +1,109 @@
+"""Runs the mission state machine: tick loop, operator requests, flight log, status snapshot."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+from . import guards
+from .fsm import Context, StateMachine, Transition
+from .states import all_states
+from .vision import vision_age
+
+REQUESTS = ("start", "abort", "land", "reset")
+
+
+class Autonomy:
+    def __init__(self, vehicle, vision, mission, log_path: str | Path | None = None, tick_hz: float = 10.0,
+                 echo=None):
+        self.vehicle, self.vision, self.mission = vehicle, vision, mission
+        self.tick_hz = tick_hz
+        self.echo = echo
+        self.events: deque = deque(maxlen=100)
+        self._log = None
+        if log_path:
+            Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+            self._log = open(log_path, "a", buffering=1)
+        self._lock = threading.Lock()
+        self._pending: deque = deque()
+        self.ctx = Context(vehicle, vision, mission, log=self.event)
+        self.sm = StateMachine(all_states(), "IDLE", self.ctx, guards.ALL, on_transition=self._on_transition)
+        self._next_telemetry = 0.0
+
+    # ---- logging -----------------------------------------------------------------------------
+
+    def event(self, kind: str, **fields):
+        rec = {"t": round(time.time(), 3), "kind": kind, "state": self.sm.name if hasattr(self, "sm") else "", **fields}
+        self.events.append(rec)
+        if self._log:
+            self._log.write(json.dumps(rec, default=str) + "\n")
+        if self.echo and kind != "telemetry":
+            self.echo(rec)
+
+    def _on_transition(self, prev: str, tr: Transition):
+        self.event("transition", **{"from": prev, "to": tr.to, "reason": tr.reason})
+
+    # ---- control -----------------------------------------------------------------------------
+
+    def request(self, name: str) -> bool:
+        if name not in REQUESTS:
+            return False
+        with self._lock:
+            self._pending.append(name)
+        self.event("request", request=name)
+        return True
+
+    def step(self):
+        """One tick: hand over at most one operator request, run guards + state, log telemetry."""
+        with self._lock:
+            self.ctx.request = self._pending.popleft() if self._pending else None
+        self.sm.tick()
+        if self.ctx.request:
+            self.event("ignored", request=self.ctx.request)
+            self.ctx.request = None
+        now = time.monotonic()
+        if self._log and now >= self._next_telemetry:
+            self._next_telemetry = now + 0.5
+            t = self.vehicle.tel
+            self.event("telemetry", mode=t.mode, armed=t.armed, lat=t.lat, lon=t.lon, alt=t.alt_rel,
+                       yaw=round(t.yaw, 3), gs=round(t.ground_speed, 2), batt=t.battery_pct, fix=t.gps_fix,
+                       sats=t.sats, agl=t.agl(now))
+
+    def run(self, stop: threading.Event, until=None):
+        """Tick at tick_hz until `stop` is set (or until(self) is true)."""
+        self.sm.start()
+        period = 1.0 / self.tick_hz
+        nxt = time.monotonic()
+        while not stop.is_set():
+            try:
+                self.step()
+            except Exception as e:  # never let a bug in one state stop the loop silently
+                self.event("error", error=repr(e))
+                if self.sm.state.airborne:
+                    self.sm.go(Transition("FAILSAFE", f"autonomy error: {e!r}"))
+            if until and until(self):
+                break
+            nxt += period
+            time.sleep(max(0.0, nxt - time.monotonic()))
+            nxt = max(nxt, time.monotonic() - period)
+
+    # ---- status ------------------------------------------------------------------------------
+
+    def status(self) -> dict:
+        st, t, now = self.sm.state, self.vehicle.tel, time.monotonic()
+        return {
+            "state": st.name if st else "",
+            "since_s": round(now - st.t_enter, 1) if st else 0,
+            "reason": self.sm.reason,
+            "detail": st.status(self.ctx) if st else {},
+            "mission": self.mission.summary(),
+            "target": self.ctx.data.get("target"),
+            "result": {k: self.ctx.data[k] for k in ("payload", "strike", "last_error") if k in self.ctx.data},
+            "vision_age_s": round(vision_age(self.vision, now), 2) if self.vision else None,
+            "telemetry": {k: v for k, v in t.as_dict().items() if k not in ("t_heartbeat", "t_position", "t_rangefinder")}
+                         | {"link_age_s": round(now - t.t_heartbeat, 1)},
+            "history": list(self.sm.history)[-15:],
+        }

@@ -1,0 +1,22 @@
+# Waypoint course. PLACEHOLDER FIELD (600 x 600 m around 32.78, -117.07): replace every
+# coordinate with the competition field before flying. Validate: bonq-auto check <this file>
+kind: waypoints
+name: sim waypoint course
+takeoff_alt_m: 15
+cruise_alt_m: 30
+cruise_speed_ms: 8
+waypoints:
+  - [32.781799, -117.070000]
+  - [32.781799, -117.067861]
+  - [32.780000, -117.067861]
+  - [32.779101, -117.068930]
+end: RTL
+fence:
+  polygon:
+    - [32.777302, -117.073209]
+    - [32.782698, -117.073209]
+    - [32.782698, -117.066791]
+    - [32.777302, -117.066791]
+  max_alt_m: 60
+sim:
+  home: [32.7800, -117.0700]
