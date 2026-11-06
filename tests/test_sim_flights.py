@@ -10,7 +10,7 @@ import pytest
 
 from bonq_autonomy import geo, mission
 from bonq_autonomy.autonomy import Autonomy
-from bonq_autonomy.mavlink import MavVehicle
+from bonq_autonomy.mavlink import MavVehicle, ml
 from bonq_autonomy.sim import SimVehicle, SimVision
 
 HOME = (32.78, -117.07)
@@ -98,6 +98,20 @@ def _on_ground_at(f, lat, lon, tol):
     return not t["armed"] and geo.distance_m(t["lat"], t["lon"], lat, lon) <= tol
 
 
+def _releases(f):
+    return [g for g in f.sim.gripper_log if g[1] == "release"]
+
+
+def _reasons(f):
+    return " | ".join(h["reason"] for h in f.auto.sm.history)
+
+
+def _wait_auto_confirmed(f):
+    """NAV_WAYPOINTS entered and the FC confirmed AUTO (so a pilot flip can't race our command)."""
+    f.wait_state("NAV_WAYPOINTS", 30)
+    assert f.wait(lambda x: x.v.tel.mode == "AUTO", 5)
+
+
 def test_waypoint_course(flight):
     f = flight(_mission("waypoints"))
     f.start()
@@ -114,9 +128,11 @@ def test_payload_drop_with_decoy(flight):
     f.wait_state("DONE", 120)
     est = f.auto.ctx.data["target"]
     assert geo.distance_m(*TARGET, est["lat"], est["lon"]) < 1.0
-    release = [s for s in f.sim.servo_log if s[2] == 1900]
+    assert f.sim.gripper_log[0][1] == "grab"                              # closed in PREFLIGHT, before arming
+    release = _releases(f)
     assert len(release) == 1
-    assert geo.distance_m(*TARGET, release[0][3], release[0][4]) < 1.5   # where the aircraft really was
+    assert geo.distance_m(*TARGET, release[0][2], release[0][3]) < 1.5   # where the aircraft really was
+    assert f.auto.ctx.data["payload"]["released"] is True
     assert "PAYLOAD_DROP" in f.states() and f.states()[-2:] == ["RETURN_HOME", "DONE"]
     # the decoy must never have been taken for the target
     assert geo.distance_m(*DECOY, est["lat"], est["lon"]) > 10
@@ -135,7 +151,7 @@ def test_no_target_search_times_out_and_comes_home(flight):
     f.start()
     f.wait_state("DONE", 90)
     assert "search timed out" in " ".join(h["reason"] for h in f.auto.sm.history)
-    assert not [s for s in f.sim.servo_log if s[2] == 1900]               # nothing dropped
+    assert not _releases(f)                                               # nothing dropped
     assert _on_ground_at(f, *HOME, tol=2.0)
 
 
@@ -153,13 +169,27 @@ def test_operator_abort_returns_home(flight):
 def test_pilot_override_stops_autonomy(flight):
     f = flight(_mission("waypoints"))
     f.start()
-    f.wait_state("NAV_WAYPOINTS", 30)
+    _wait_auto_confirmed(f)
     f.sim.pilot_set_mode("LOITER")
     f.wait_state("PILOT_OVERRIDE", 8)
     time.sleep(2.0)
     assert f.sim.truth()["mode"] == "LOITER"   # we did not fight the pilot
     f.sim.pilot_set_mode("LAND")
     f.wait_state("DONE", 60)
+
+
+def test_pilot_switch_overwritten_by_our_command_is_given_back(flight):
+    """The pilot flips the switch and one of our mode commands lands right after it, so no heartbeat
+    ever shows the pilot's mode. The switch itself moved: autonomy yields and restores the mode."""
+    f = flight(_mission("waypoints"))
+    assert f.wait(lambda x: x.v.fltmode_ch == 5, 5)
+    f.start()
+    _wait_auto_confirmed(f)
+    f.sim.pilot_set_mode("ALT_HOLD")
+    f.sim.force_mode("AUTO")
+    f.wait_state("PILOT_OVERRIDE", 5)
+    assert "flight-mode switch" in f.auto.sm.reason
+    assert f.wait(lambda x: x.sim.truth()["mode"] == "ALT_HOLD", 5)
 
 
 def test_gps_glitch_lands(flight):
@@ -227,19 +257,35 @@ def test_operator_page_and_map(flight):
 
     from bonq_autonomy.control import serve
 
+    import urllib.error
+
     f = flight(_mission("payload"), decoys=[DECOY])
     hits = []
-    srv = serve(f.auto, host="127.0.0.1", port=0, actions={"probe": ("Probe", lambda: hits.append(1))})
+    srv = serve(f.auto, host="127.0.0.1", port=0, token="s3cret", actions={"probe": ("Probe", lambda: hits.append(1))})
     base = f"http://127.0.0.1:{srv.server_address[1]}"
     f.auto.extra_status = lambda: {"truth": f.sim.truth(), "target": TARGET, "decoys": [DECOY], "speedup": SPEEDUP}
+
+    def strict(raw):  # what a browser's JSON.parse accepts: no Infinity / NaN
+        return json.loads(raw, parse_constant=lambda c: pytest.fail(f"non-standard JSON constant {c}"))
+
+    def post(path, **headers):
+        req = urllib.request.Request(base + path, method="POST", headers=headers)
+        try:
+            return urllib.request.urlopen(req).read()
+        except urllib.error.HTTPError as e:
+            return e.code
+
     try:
         assert b"BONQ autonomy" in urllib.request.urlopen(base + "/").read()
-        post = lambda path: urllib.request.urlopen(urllib.request.Request(base + path, method="POST")).read()
-        assert post("/sim/probe") == b"injected" and hits == [1]
-        assert post("/cmd/start") == b"queued"
+        st = strict(urllib.request.urlopen(base + "/status").read())     # before any vision frame
+        assert st["vision_used"] and st["vision_age_s"] is None or st["vision_age_s"] >= 0
+        assert post("/cmd/start") == 403                                     # no token
+        assert post("/cmd/start", **{"X-Token": "s3cret", "Origin": "http://evil.example"}) == 403
+        assert post("/sim/probe", **{"X-Token": "s3cret"}) == b"injected" and hits == [1]
+        assert post("/cmd/start", **{"X-Token": "s3cret"}) == b"queued"
         f.wait_state("TARGET_SEARCH", 40)
-        assert f.wait(lambda x: json.loads(urllib.request.urlopen(base + "/status").read())["map"]["footprint"], 5)
-        st = json.loads(urllib.request.urlopen(base + "/status").read())
+        assert f.wait(lambda x: strict(urllib.request.urlopen(base + "/status").read())["map"]["footprint"], 5)
+        st = strict(urllib.request.urlopen(base + "/status").read())
         assert len(st["geometry"]["fence"]) == 4 and len(st["geometry"]["search"]) == 5
         assert st["map"]["trail"] and st["map"]["aircraft"]["armed"]
         assert st["sim"]["actions"] == [["probe", "Probe"]]
@@ -265,3 +311,116 @@ def test_stale_telemetry_in_flight_is_a_failsafe(flight):
     f.v._t_streams = time.monotonic() + 60          # suppress the automatic re-request for this test
     f.wait_state("FAILSAFE", 8)
     assert f.auto.sm.reason == "FC position telemetry stopped"
+
+
+# ---- audit fixes (2026-11-06) ------------------------------------------------------------------
+
+def test_takeoff_ack_lost_still_flies(flight):
+    """A lost TAKEOFF ACK used to look like a refusal: the retry was rejected mid-climb and the code
+    disarmed. Now the climb itself confirms the takeoff."""
+    f = flight(_mission("waypoints"))
+    f.sim.drop_acks[ml.MAV_CMD_NAV_TAKEOFF] = 1
+    f.start()
+    f.wait_state("NAV_WAYPOINTS", 30)
+    assert "refused takeoff" not in _reasons(f)
+    assert f.sim.truth()["armed"]
+
+
+def test_takeoff_refused_on_the_ground_disarms(flight):
+    f = flight(_mission("waypoints"))
+    orig = f.sim._command
+
+    def refuse_takeoff(m, now):
+        if m.command == ml.MAV_CMD_NAV_TAKEOFF:
+            return f.sim._ack(m.command, ml.MAV_RESULT_FAILED)
+        return orig(m, now)
+
+    f.sim._command = refuse_takeoff
+    f.start()
+    f.wait_state("TAKEOFF", 10)
+    f.wait_state("IDLE", 10)
+    assert "refused takeoff" in f.auto.sm.reason
+    assert f.wait(lambda x: not x.sim.truth()["armed"], 5)
+
+
+@pytest.mark.parametrize("pilot_mode, expect", [(None, "FAILSAFE"), ("ALT_HOLD", "PILOT_OVERRIDE")])
+def test_autonomy_restarted_in_flight(flight, pilot_mode, expect):
+    """The autonomy process dies mid-flight and systemd restarts it: the new instance must not sit
+    in IDLE while the aircraft holds a GUIDED / AUTO target with nobody steering it."""
+    m = _mission("waypoints")
+    f = flight(m)
+    f.start()
+    _wait_auto_confirmed(f)
+    f.stop.set()                                   # "crash": the old tick loop stops dead
+    f.thread.join(timeout=2)
+    if pilot_mode:
+        f.sim.pilot_set_mode(pilot_mode)
+        # a new process starts from a fresh heartbeat (it waits for one before anything else)
+        assert f.wait(lambda x: x.v.tel.mode == pilot_mode, 3)
+    f.v.commanded_mode, f.v._expected_modes = None, set()     # a new process knows nothing
+    f.auto = Autonomy(f.v, f.vision, m)
+    f.stop = threading.Event()
+    f.thread = threading.Thread(target=f.auto.run, args=(f.stop,), daemon=True)
+    f.thread.start()
+    f.wait_state(expect, 5)
+    if expect == "FAILSAFE":
+        assert f.wait(lambda x: x.sim.truth()["mode"] == "RTL", 5)
+        f.wait_state("DONE", 90)
+        assert _on_ground_at(f, *HOME, tol=2.0)
+    else:
+        time.sleep(1.0)
+        assert f.sim.truth()["mode"] == pilot_mode          # the pilot keeps it
+        f.auto.request("land")                              # the operator can still act
+        f.wait_state("LAND", 5)
+
+
+def test_rtl_refused_falls_back_to_land(flight):
+    f = flight(_mission("waypoints"))
+    f.start()
+    _wait_auto_confirmed(f)
+    f.sim.deny_modes = {"RTL"}
+    f.auto.request("abort")
+    f.wait_state("FAILSAFE", 5)
+    assert f.wait(lambda x: x.sim.truth()["mode"] == "LAND", 10)
+    f.wait_state("DONE", 60)
+    assert f.auto.sm.reason.startswith("failsafe LAND")
+
+
+def test_link_loss_during_strike_descent_keeps_landing(flight):
+    f = flight(_mission("strike"), seed=3)
+    f.start()
+    f.wait_state("STRIKE", 120)
+    assert f.wait(lambda x: getattr(x.auto.sm.state, "phase", "") == "descend", 30)
+    f.sim.drop_link(4.0)
+    f.wait_state("FAILSAFE", 8)
+    assert f.auto.sm.state.action == "LAND"
+    modes = set()
+    f.wait(lambda x: modes.add(x.sim.truth()["mode"]) or not x.sim.truth()["armed"], 60)
+    assert "RTL" not in modes                       # never climbed away from the target
+    assert _on_ground_at(f, *TARGET, tol=1.5)
+
+
+def test_payload_servo_method_on_a_gripper_output_is_refused(flight):
+    """payload.method servo while the FC output is a gripper (SERVO9_FUNCTION 28): ArduPilot refuses
+    DO_SET_SERVO. That must be loud, never 'payload released'."""
+    f = flight(_mission("payload", payload={"method": "servo"}))
+    f.start()
+    f.wait_state("PREFLIGHT", 5)
+    f.wait_state("IDLE", 20)                                   # hold could not be commanded
+    assert "payload_secured" in f.auto.sm.reason
+    f.sim.params["SERVO9_FUNCTION"] = 0.0                      # fix the FC: now it flies...
+    f.auto.request("start")
+    f.wait_state("PAYLOAD_DROP", 120)
+    f.sim.params["SERVO9_FUNCTION"] = 28.0                     # ...and breaks again before the drop
+    f.wait_state("RETURN_HOME", 30)
+    assert "payload NOT dropped" in f.auto.sm.reason
+    assert f.auto.ctx.data["payload"]["released"] is False
+
+
+def test_payload_with_nadir_camera(flight):
+    f = flight(_mission("payload", camera_pitch_deg=90))
+    f.start()
+    f.wait_state("DONE", 150)
+    est = f.auto.ctx.data["target"]
+    assert geo.distance_m(*TARGET, est["lat"], est["lon"]) < 1.5
+    assert len(_releases(f)) == 1

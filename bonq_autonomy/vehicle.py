@@ -1,6 +1,6 @@
 """What the state machine knows about, and can ask of, the flight controller.
 
-`Vehicle` is the interface; `mavlink.MavVehicle` implements it over MAVLink (serial to the FC, or UDP
+`Vehicle` is the interface; `mavlink.MavVehicle` implements it over MAVLink (serial to the FC, or TCP
 to ArduPilot SITL / the built-in simulator). Times are time.monotonic() seconds on this machine.
 """
 
@@ -10,7 +10,11 @@ import bisect
 import math
 import threading
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field, fields
+
+
+# MAV_LANDED_STATE
+LANDED_UNKNOWN, ON_GROUND, IN_AIR, TAKING_OFF, LANDING = 0, 1, 2, 3, 4
 
 
 @dataclass
@@ -40,7 +44,7 @@ class Telemetry:
     battery_pct: float | None = None
     voltage: float | None = None
     home: tuple[float, float, float] | None = None
-    landed_state: int = 0                 # MAV_LANDED_STATE: 1 on ground, 2 in air, 3 takeoff, 4 landing
+    landed_state: int = 0                 # MAV_LANDED_STATE: 0 unknown, 1 on ground, 2 in air, 3 takeoff, 4 landing
     ekf_ok: bool | None = None
     mission_current: int = -1
     mission_reached: int = -1
@@ -61,8 +65,21 @@ class Telemetry:
             return self.rangefinder_m * math.cos(self.roll) * math.cos(self.pitch)
         return self.alt_rel
 
+    def cell_voltage(self, cells: int) -> float | None:
+        return self.voltage / cells if self.voltage is not None and cells > 0 else None
+
+    def flying(self) -> bool:
+        """Armed and off the ground, as far as the FC's telemetry says."""
+        if not self.armed:
+            return False
+        if self.landed_state in (IN_AIR, TAKING_OFF, LANDING):
+            return True
+        return self.landed_state == LANDED_UNKNOWN and self.alt_rel is not None and self.alt_rel > 2.0
+
     def as_dict(self) -> dict:
-        d = asdict(self)
+        # Field by field (not dataclasses.asdict, which deep-copies): the MAVLink reader thread keeps
+        # writing to this object, and list() of a deque is atomic where a Python-level copy is not.
+        d = {f.name: getattr(self, f.name) for f in fields(self)}
         d["statustext"] = list(self.statustext)[-5:]
         return d
 
@@ -140,6 +157,17 @@ class Vehicle:
     poses: PoseHistory
     commanded_mode: str | None = None
     t_mode_commanded: float = 0.0
+    last_mode_denied: bool = False         # the last set_mode() was explicitly refused (not just unanswered)
+
+    def take_mode_events(self) -> list[tuple[str, str]]:
+        """Mode changes nobody here asked for since the last call, as (source, mode): ("fc", mode) when
+        a heartbeat showed a mode autonomy did not command, ("switch", mode) when the pilot moved the
+        transmitter's flight-mode switch. Consumed on read."""
+        return []
+
+    def mode_is_foreign(self) -> bool:
+        """The FC is in a mode autonomy neither commanded nor was leaving."""
+        return False
 
     def set_mode(self, mode: str) -> bool: raise NotImplementedError
     def arm(self) -> bool: raise NotImplementedError
@@ -151,6 +179,7 @@ class Vehicle:
 
     def set_speed(self, ms: float) -> bool: raise NotImplementedError
     def set_servo(self, channel: int, pwm: int) -> bool: raise NotImplementedError
+    def gripper(self, release: bool) -> bool: raise NotImplementedError
     def upload_route(self, points: list[tuple[float, float]], alt_rel: float, speed_ms: float) -> int: raise NotImplementedError
     def upload_fence(self, polygon: list[tuple[float, float]]) -> bool: raise NotImplementedError
     def get_param(self, name: str, timeout: float = 2.0) -> float | None: raise NotImplementedError

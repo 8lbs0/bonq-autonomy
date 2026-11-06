@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import secrets
 import signal
 import socket
 import sys
@@ -97,8 +99,9 @@ def _serve_and_run(auto, args, stop: threading.Event, until=None, actions=None):
         from .control import serve
 
         serve(auto, port=args.port, token=args.token, actions=actions)
-        print(f"operator page: http://localhost:{args.port}/  (other machines: http://{socket.gethostname()}.local:{args.port}/)",
-              flush=True)
+        q = f"?token={args.token}" if args.token else ""
+        print(f"operator page: http://localhost:{args.port}/{q}  "
+              f"(other machines: http://{socket.gethostname()}.local:{args.port}/{q})", flush=True)
     auto.run(stop, until=until)
 
 
@@ -110,6 +113,10 @@ def cmd_run(args):
     m = _load(args.mission)
     if m.problems():
         sys.exit("mission has problems, run `bonq-auto check` on it")
+    if args.port and not args.token:
+        # Start arms and takes off: on the real aircraft the page is never open to anyone on the network.
+        args.token = secrets.token_urlsafe(9)
+        print("no --token / $BONQ_TOKEN given: using a one-off token for this run", flush=True)
     log = Path(args.log_dir) / f"flight_{datetime.now():%Y%m%d_%H%M%S}.jsonl"
     v = MavVehicle(args.connect, baud=args.baud)
     print(f"waiting for the FC on {args.connect} ...", flush=True)
@@ -133,10 +140,15 @@ def cmd_run(args):
     try:
         _serve_and_run(auto, args, stop)
     finally:
-        # Never leave the aircraft holding a stale GUIDED target with nobody steering it.
-        if auto.sm.state is not None and auto.sm.state.airborne and v.tel.armed:
-            print(f"autonomy stopping in flight: commanding {m.failsafe.action}", flush=True)
-            v.set_mode(m.failsafe.action)
+        # Never leave the aircraft holding a stale GUIDED target with nobody steering it. (A crash
+        # skips this; the restarted service finds the aircraft flying and goes to FAILSAFE itself.)
+        st = auto.sm.state
+        if st is not None and st.airborne and v.tel.armed:
+            from .guards import descending
+
+            action = "LAND" if descending(auto.ctx, st) else m.failsafe.action
+            print(f"autonomy stopping in flight: commanding {action}", flush=True)
+            v.set_mode(action)
         v.close()
         if vision:
             vision.close()
@@ -161,7 +173,8 @@ def cmd_sim(args):
     sim = SimVehicle(tuple(home), f"tcpin:127.0.0.1:{port}", speedup=args.speedup).start()
     v = MavVehicle(f"tcp:127.0.0.1:{port}")
     vision_port = _free_port() if args.udp_vision else None
-    sim_vision = SimVision(sim, target, cam_pitch_deg=m.camera_pitch_deg, decoys=decoys, seed=args.seed,
+    cam_pitch = m.camera_pitch_deg if m.camera_pitch_deg is not None else 90.0   # waypoints missions: unused
+    sim_vision = SimVision(sim, target, cam_pitch_deg=cam_pitch, decoys=decoys, seed=args.seed,
                            publish=("127.0.0.1", vision_port) if vision_port else None)
     vision = UdpVision(port=vision_port) if vision_port else sim_vision
     if not v.wait_connected(10):
@@ -244,7 +257,8 @@ def main(argv=None):
     def run_args(p):
         p.add_argument("mission")
         p.add_argument("--port", type=int, default=8081, help="operator page port (0 = off)")
-        p.add_argument("--token", help="require this X-Token on operator commands")
+        p.add_argument("--token", default=os.environ.get("BONQ_TOKEN") or None,
+                       help="require this X-Token on operator commands (default $BONQ_TOKEN; `run` makes one up if unset)")
 
     p = sub.add_parser("run", help="fly a mission on the real aircraft")
     run_args(p)

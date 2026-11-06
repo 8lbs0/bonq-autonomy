@@ -1,0 +1,102 @@
+# BONQ flight controller parameters - ArduCopter 4.7.x on the MicoAir743 v2.
+# The source of truth for the FC. Load in Mission Planner (Config > Full Parameter List > Load from
+# file > Write Params), then reboot the FC. tests/test_params.py checks this file against the
+# autonomy code and the SITL params, so change it here, not only on the FC.
+# Started from docs/avionics-trade-study/digital_artifacts/bonq_starter_lipo.param (Rev C, 2026-10-16),
+# plus the fixes from the 2026-11-06 audit (battery failsafe actions, BATT_CAPACITY, rangefinder type,
+# ELRS 420k, flow control, RC switches).
+#
+# PACK-DEPENDENT - values below are for a 6S 3500 mAh LiPo. When the flight pack is final, set
+# BATT_CAPACITY, BATT_LOW_MAH, BATT_CRT_MAH, BATT_ARM_VOLT, BATT_LOW_VOLT, BATT_CRT_VOLT,
+# MOT_BAT_VOLT_MIN, MOT_BAT_CURR_MAX. For the 6S1P Molicel P45B Li-ion (4500 mAh, 45 A):
+#   BATT_CAPACITY 4500, BATT_LOW_MAH 1350, BATT_CRT_MAH 675, BATT_ARM_VOLT 23.4,
+#   BATT_LOW_VOLT 19.2, BATT_CRT_VOLT 18.0, MOT_BAT_VOLT_MIN 18.0, MOT_BAT_CURR_MAX 45
+# Also match failsafe.cells / min_cell_v / preflight_min_cell_v in the mission file.
+# BENCH-CALIBRATE: BATT_VOLT_MULT, BATT_AMP_PERVLT, INS_HNTCH_FREQ, GRIP_RELEASE / GRIP_GRAB / GRIP_NEUTRAL.
+# TRANSMITTER-DEPENDENT: FLTMODE_CH / FLTMODE1..6 and RC7_OPTION below - check on the bench, props off.
+#
+# --- frame / motors / ESC (MicoAir 70A AM32 4-in-1, DShot600, bidirectional for the notch)
+FRAME_CLASS,1
+FRAME_TYPE,12
+MOT_PWM_TYPE,6
+SERVO_DSHOT_ESC,1
+SERVO_BLH_BDMASK,15
+SERVO_BLH_POLES,14
+INS_HNTCH_ENABLE,1
+INS_HNTCH_MODE,3
+INS_HNTCH_REF,1
+INS_HNTCH_FREQ,70
+INS_HNTCH_BW,35
+INS_HNTCH_HMNCS,3
+INS_HNTCH_OPTS,2
+#
+# --- serial ports
+# SERIAL1: Raspberry Pi 5 UART0 (/dev/ttyAMA0), MAVLink 2 at 921600, TX/RX/GND only -> no flow control
+SERIAL1_PROTOCOL,2
+SERIAL1_BAUD,921
+BRD_SER1_RTSCTS,0
+# SERIAL3: GPS
+SERIAL3_PROTOCOL,5
+GPS1_TYPE,1
+# SERIAL4: SiK telemetry radio to the ground station
+SERIAL4_PROTOCOL,2
+SERIAL4_BAUD,57
+# SERIAL5: TF-Luna LiDAR (serial / UART mode, 115200)
+SERIAL5_PROTOCOL,9
+SERIAL5_BAUD,115
+# SERIAL6: ELRS receiver (CRSF). SERIAL7: DisplayPort
+SERIAL6_PROTOCOL,23
+SERIAL7_PROTOCOL,16
+RSSI_TYPE,3
+#
+# --- rangefinder: TF-Luna on a UART is "Benewake-Serial" (20). 27 is the TF03, a different sensor.
+RNGFND1_TYPE,20
+RNGFND1_MIN,0.2
+RNGFND1_MAX,8
+RNGFND1_ORIENT,25
+#
+# --- battery monitor + failsafe (PACK-DEPENDENT, see the header)
+BATT_MONITOR,4
+BATT_VOLT_PIN,10
+BATT_CURR_PIN,11
+BATT_VOLT_MULT,21.12
+BATT_AMP_PERVLT,78.4
+BATT_CAPACITY,3500
+BATT_ARM_VOLT,23.4
+BATT_FS_VOLTSRC,1
+BATT_LOW_VOLT,21.0
+BATT_CRT_VOLT,20.4
+BATT_LOW_MAH,1050
+BATT_CRT_MAH,525
+# low -> RTL, critical -> LAND. (Default 0 = warning only: the FC would hover until the pack died.)
+BATT_FS_LOW_ACT,2
+BATT_FS_CRT_ACT,1
+MOT_BAT_VOLT_MAX,25.2
+MOT_BAT_VOLT_MIN,19.8
+MOT_BAT_CURR_MAX,90
+#
+# --- payload release: servo gripper on output 9, driven by autonomy with MAV_CMD_DO_GRIPPER
+# (mission payload.method: gripper). GRIP_GRAB / GRIP_RELEASE are the closed / open PWMs - set on the bench.
+GRIP_ENABLE,1
+GRIP_TYPE,1
+SERVO9_FUNCTION,28
+#
+# --- RC: ELRS at 420 kbaud (RC_OPTIONS bit 13) on top of the default 32
+RC_OPTIONS,8224
+# Flight-mode switch: any flip hands the aircraft to the pilot (autonomy watches this channel and
+# yields at once). 3-position switch: low = LOITER, middle = ALT_HOLD, high = LAND.
+FLTMODE_CH,5
+FLTMODE1,5
+FLTMODE2,5
+FLTMODE3,2
+FLTMODE4,2
+FLTMODE5,6
+FLTMODE6,9
+# Motor emergency stop on a transmitter switch (high = motors stopped)
+RC7_OPTION,31
+# Arming stays with autonomy (MAVLink, operator Start). An RC arm/disarm switch (RCn_OPTION 153) also
+# DISARMS IN FLIGHT when flipped low - decide deliberately before adding one (REQ-15).
+#
+# --- failsafes: RC loss -> RTL; GCS (SiK) heartbeat loss -> RTL (REQ-13); EKF -> LAND (default)
+FS_THR_ENABLE,1
+FS_GCS_ENABLE,1

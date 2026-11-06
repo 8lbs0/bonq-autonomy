@@ -21,6 +21,8 @@ bonq_autonomy/
   mapview.py    what the map draws: fence, route, search points, trail, camera footprint, fixes
   sim.py        fake ArduCopter over real MAVLink + fake camera, for end-to-end tests
 missions/       example missions (placeholder field - replace the coordinates)
+params/         bonq_fc.param: the flight controller's ArduPilot parameters (load in Mission Planner)
+sitl/           ArduPilot SITL in Docker, with params mirroring the FC
 ```
 
 ```bash
@@ -31,11 +33,31 @@ bonq-auto sim missions/sim_payload.yaml --autostart             # fly it in the 
 bonq-auto sim missions/sim_payload.yaml                         # GUI: open http://localhost:8081, press Start
 python -m pytest                                                # unit tests + simulated flights
 
-# on the Pi (FC on UART0, bonq-vision run ... --publish 127.0.0.1:14600)
+# on the Pi (FC on UART0, bonq-vision run ... --hfov 102 --publish 127.0.0.1:14600)
+./scripts/setup_pi.sh missions/<field>.yaml                     # venv, systemd unit, operator token
 bonq-auto mav                                                   # telemetry: wiring / params check
-bonq-auto run missions/mission.yaml                             # operator page on :8081
-bonq-auto run missions/mission.yaml --connect tcp:127.0.0.1:5760   # against ArduPilot SITL
+bonq-auto run missions/<field>.yaml                             # operator page on :8081 (?token=...)
+bonq-auto run missions/sim_waypoints.yaml --connect tcp:127.0.0.1:5760   # against ArduPilot SITL
 ```
 
-Missions only arm when Start is pressed on the operator page. The RC transmitter (mode switch,
-emergency stop) always overrides: if the flight mode changes outside autonomy, it stops commanding.
+Missions only arm when Start is pressed on the operator page (token required). The RC transmitter
+(mode switch, emergency stop) always overrides: if the pilot moves the mode switch or the flight
+mode changes outside autonomy, it stops commanding. Copy a `missions/sim_*.yaml` for the real field:
+replace every coordinate and set the measured `camera_pitch_deg`.
+
+## Work in progress (as of 2026-11-06)
+
+Validated in the built-in simulator only (`python -m pytest`, 92 tests). Not yet done:
+
+- **Battery params are placeholders.** `params/bonq_fc.param` is set for a 6S 3500 mAh LiPo; the
+  PACK-DEPENDENT values (top of the file) and `failsafe.cells` / `min_cell_v` /
+  `preflight_min_cell_v` in the mission must be set once the flight pack is chosen.
+- **Not run on real ArduPilot yet:** the new params in SITL, `DO_GRIPPER`, mode-switch watching
+  (`RC_CHANNELS` / `FLTMODE_CH`), takeoff-without-ACK, restart-in-flight recovery. Do bring-up
+  steps 2-3 in `AUTONOMY.md` (SITL, then props-off bench) before flying.
+- **Transmitter-dependent:** `FLTMODE_CH` / `FLTMODE1..6` and `RC7_OPTION` (E-stop) assume a
+  3-position switch on channel 5 and the E-stop on channel 7 - check on the bench.
+- **Team decisions pending:** Pi Wi-Fi in flight (the operator page needs it; the ICD says off),
+  mavlink-router vs direct serial, an RC arm switch (REQ-15), the measured `camera_pitch_deg`.
+- **Not built:** lens-distortion correction (needs a calibration of the real camera), a lawnmower
+  search pattern for a straight-down camera, starting a mission without Wi-Fi.

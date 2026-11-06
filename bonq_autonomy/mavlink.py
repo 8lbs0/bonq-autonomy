@@ -1,12 +1,17 @@
 """MAVLink 2 link to ArduPilot: telemetry in, commands out.
 
     MavVehicle("/dev/ttyAMA0", baud=921600)   Pi 5 UART0 (GPIO14 TX, GPIO15 RX) -> FC TELEM port
-    MavVehicle("udpin:0.0.0.0:14550")         ArduPilot SITL / the built-in simulator
+    MavVehicle("tcp:127.0.0.1:5760")          ArduPilot SITL / the built-in simulator
 
 We identify as the onboard computer (sysid 1, compid 191, MAV_TYPE_ONBOARD_CONTROLLER), send a 1 Hz
 heartbeat, ask the FC for the telemetry streams we need (SET_MESSAGE_INTERVAL), and keep everything
 in a Telemetry snapshot updated by a reader thread. Commands go out as COMMAND_LONG and wait for
 the matching COMMAND_ACK; missions and the geofence use the standard mission upload handshake.
+
+Mode changes nobody here asked for are latched for the override guard: a heartbeat showing a mode
+autonomy did not command (FC failsafe, pilot), and the transmitter's flight-mode switch moving
+(RC_CHANNELS on FLTMODE_CH) - the second catches a pilot whose switch flip was overwritten by one of
+our own mode commands before a heartbeat could show it.
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ import os
 import queue
 import threading
 import time
+from collections import deque
 
 os.environ.setdefault("MAVLINK20", "1")  # must be set before pymavlink loads its dialect
 from pymavlink import mavutil  # noqa: E402
@@ -35,10 +41,20 @@ EKF_ATTITUDE, EKF_POS_HORIZ_ABS, EKF_UNINITIALIZED, EKF_GPS_GLITCHING = 1, 16, 1
 
 ACK_OK = (ml.MAV_RESULT_ACCEPTED, ml.MAV_RESULT_IN_PROGRESS)
 
+# ArduPilot's flight-mode switch bands (RC_Channel::get_mode_switch position, FLTMODE1..6)
+MODE_SWITCH_EDGES = (1230, 1360, 1490, 1620, 1749)
+SWITCH_DEBOUNCE_S = 0.2
+GPS_JUMP_WINDOW_S = 2.0
+
+
+def mode_switch_position(pwm: int) -> int:
+    return sum(pwm > e for e in MODE_SWITCH_EDGES)
+
 
 class MavVehicle(Vehicle):
     STREAMS_HZ = {"GLOBAL_POSITION_INT": 10, "ATTITUDE": 20, "GPS_RAW_INT": 5, "SYS_STATUS": 2,
-                  "DISTANCE_SENSOR": 10, "EXTENDED_SYS_STATE": 2, "EKF_STATUS_REPORT": 2, "MISSION_CURRENT": 2}
+                  "DISTANCE_SENSOR": 10, "EXTENDED_SYS_STATE": 2, "EKF_STATUS_REPORT": 2, "MISSION_CURRENT": 2,
+                  "RC_CHANNELS": 10}
 
     def __init__(self, device: str, baud: int = 921600, source_system: int = 1, source_component: int = 191,
                  log=None):
@@ -53,6 +69,16 @@ class MavVehicle(Vehicle):
         self.mav_type = ml.MAV_TYPE_QUADROTOR
         self.commanded_mode = None
         self.t_mode_commanded = 0.0
+        self.last_mode_denied = False
+        self._expected_modes: set[str] = set()       # modes the FC may show without it being someone else's doing
+        self._mode_events: list[tuple[str, str]] = []
+        self._events_lock = threading.Lock()
+        self.fltmode_ch: int | None = None           # transmitter flight-mode channel (FLTMODE_CH)
+        self.fltmodes: dict[int, str] = {}           # switch position 0..5 -> mode name (FLTMODE1..6)
+        self._switch_pos: int | None = None
+        self._switch_pending: tuple[int, float] | None = None
+        self._gps_jumps: deque = deque()
+        self._rerequesting = threading.Event()
         self._t0 = time.monotonic()
         self._subs: list[tuple[set, queue.Queue]] = []
         self._sub_lock = threading.Lock()
@@ -80,7 +106,22 @@ class MavVehicle(Vehicle):
             time.sleep(0.05)
         self.request_streams()
         self.request_home()
+        threading.Thread(target=self._read_mode_switch, daemon=True, name="mav-fltmode").start()
         return True
+
+    def _read_mode_switch(self):
+        """Learn which RC channel is the flight-mode switch and what each position selects."""
+        ch = self.get_param("FLTMODE_CH")
+        if not ch or not 1 <= int(ch) <= 18:
+            self.log("mavlink", mode_switch="FLTMODE_CH not readable: switch moves won't be seen")
+            return
+        names = mavutil.mode_mapping_bynumber(self.mav_type) or {}
+        modes = {}
+        for i in range(6):
+            v = self.get_param(f"FLTMODE{i + 1}")
+            if v is not None:
+                modes[i] = names.get(int(v), str(int(v)))
+        self.fltmodes, self.fltmode_ch = modes, int(ch)
 
     def request_streams(self):
         self._t_streams = time.monotonic()
@@ -106,6 +147,11 @@ class MavVehicle(Vehicle):
                 continue
             if m is None or m.get_type() == "BAD_DATA":
                 continue
+            # Once we know which autopilot we fly, ignore everything else on the link (a GCS, a
+            # gimbal, forwarded traffic): their ACKs or positions must never be taken for the FC's.
+            if (self.target_system is not None and m.get_type() != "HEARTBEAT"
+                    and (m.get_srcSystem(), m.get_srcComponent()) != (self.target_system, self.target_component)):
+                continue
             try:
                 self._handle(m, time.monotonic())
             except Exception as e:  # one malformed packet must never kill the reader
@@ -126,9 +172,11 @@ class MavVehicle(Vehicle):
             elif (m.get_srcSystem(), m.get_srcComponent()) != (self.target_system, self.target_component):
                 return
             tel.t_heartbeat = now
-            tel.mode = mavutil.mode_string_v10(m)
+            mode = mavutil.mode_string_v10(m)
             tel.armed = bool(m.base_mode & ml.MAV_MODE_FLAG_SAFETY_ARMED)
             self.mav_type = m.type
+            self._check_mode(mode)
+            tel.mode = mode
         elif t == "GLOBAL_POSITION_INT":
             tel.lat, tel.lon = m.lat / 1e7, m.lon / 1e7
             tel.alt_rel, tel.alt_amsl = m.relative_alt / 1000, m.alt / 1000
@@ -161,6 +209,8 @@ class MavVehicle(Vehicle):
             tel.mission_current = m.seq
         elif t == "MISSION_ITEM_REACHED":
             tel.mission_reached = max(tel.mission_reached, m.seq)
+        elif t == "RC_CHANNELS":
+            self._handle_rc(m, now)
         elif t == "STATUSTEXT":
             tel.statustext.append((round(time.time(), 1), m.severity, m.text))
             self.log("fc", severity=m.severity, text=m.text)
@@ -181,8 +231,55 @@ class MavVehicle(Vehicle):
         if self._last_raw_fix:
             t0, lat0, lon0 = self._last_raw_fix
             vel = max(m.vel / 100 if m.vel != 65535 else 0.0, tel.ground_speed)
-            tel.gps_jump_m = max(0.0, geo.distance_m(lat0, lon0, lat, lon) - vel * (now - t0))
+            self._gps_jumps.append((now, max(0.0, geo.distance_m(lat0, lon0, lat, lon) - vel * (now - t0))))
         self._last_raw_fix = (now, lat, lon)
+        # Report the worst step of the last couple of seconds, not just the latest one: the guard
+        # runs between ticks, and a tick blocked on a command must not skip over a one-sample jump.
+        while self._gps_jumps and now - self._gps_jumps[0][0] > GPS_JUMP_WINDOW_S:
+            self._gps_jumps.popleft()
+        tel.gps_jump_m = max((j for _, j in self._gps_jumps), default=0.0)
+
+    # ---- mode changes made by someone else ---------------------------------------------------
+
+    def _check_mode(self, mode: str):
+        if self.commanded_mode is None or not mode:
+            return
+        if mode == self.commanded_mode:
+            self._expected_modes = {mode}       # our command took effect
+        elif mode not in self._expected_modes and mode != self.tel.mode:
+            with self._events_lock:
+                self._mode_events.append(("fc", mode))
+            self.log("mavlink", foreign_mode=mode, commanded=self.commanded_mode)
+
+    def _handle_rc(self, m, now: float):
+        ch = self.fltmode_ch
+        if not ch or m.chancount < ch:
+            return
+        pwm = getattr(m, f"chan{ch}_raw", 0)
+        if not 800 <= pwm <= 2200:      # 0 / 65535: channel not present or no RC
+            return
+        pos = mode_switch_position(pwm)
+        if self._switch_pos is None or pos == self._switch_pos:
+            self._switch_pos, self._switch_pending = pos, None
+            return
+        if self._switch_pending is None or self._switch_pending[0] != pos:
+            self._switch_pending = (pos, now)
+        elif now - self._switch_pending[1] >= SWITCH_DEBOUNCE_S:
+            self._switch_pos, self._switch_pending = pos, None
+            mode = self.fltmodes.get(pos, "")
+            with self._events_lock:
+                self._mode_events.append(("switch", mode))
+            self.log("mavlink", mode_switch=pos, mode=mode)
+
+    def take_mode_events(self) -> list[tuple[str, str]]:
+        with self._events_lock:
+            ev, self._mode_events = self._mode_events, []
+        return ev
+
+    def mode_is_foreign(self) -> bool:
+        mode = self.tel.mode
+        return bool(self.commanded_mode and mode and mode != self.commanded_mode
+                    and mode not in self._expected_modes)
 
     @contextlib.contextmanager
     def _subscribe(self, types):
@@ -209,21 +306,31 @@ class MavVehicle(Vehicle):
             except OSError:
                 pass
             # An FC that rebooted (brown-out, or SITL restarted) keeps sending heartbeats but has
-            # forgotten our SET_MESSAGE_INTERVAL requests: telemetry silently freezes. Ask again.
+            # forgotten our SET_MESSAGE_INTERVAL requests: telemetry silently freezes. Ask again -
+            # on its own thread, so our heartbeat keeps going during the (slow) requests.
             now = time.monotonic()
             if (self._t_streams and self.connected and now - self.tel.t_position > 2.0
-                    and now - self._t_streams > 5.0):
+                    and now - self._t_streams > 5.0 and not self._rerequesting.is_set()):
                 self.log("mavlink", telemetry="stale, re-requesting streams")
-                self.request_streams()
-                self.request_home()
+                self._rerequesting.set()
+                self._t_streams = now
+                threading.Thread(target=self._rerequest, daemon=True, name="mav-streams").start()
+
+    def _rerequest(self):
+        try:
+            self.request_streams()
+            self.request_home()
+        finally:
+            self._rerequesting.clear()
 
     def _ts(self):
         return self.target_system or 1, self.target_component
 
-    def command(self, cmd: int, *params: float, timeout: float = 1.5, retries: int = 2) -> bool:
-        """COMMAND_LONG, retried until a COMMAND_ACK for it arrives. Denied = False at once."""
+    def command_result(self, cmd: int, *params: float, timeout: float = 1.5, retries: int = 2) -> int | None:
+        """COMMAND_LONG, re-sent until a COMMAND_ACK for it arrives: the MAV_RESULT, or None if
+        nothing answered. Only use retries > 0 for commands that are safe to receive twice."""
         if self.target_system is None:
-            return False
+            return None
         p = (list(params) + [0.0] * 7)[:7]
         ts, tc = self._ts()
         with self._subscribe(["COMMAND_ACK"]) as q:
@@ -238,19 +345,30 @@ class MavVehicle(Vehicle):
                     if ack.command == cmd:
                         if ack.result not in ACK_OK:
                             self.log("mavlink", denied=cmd, result=ack.result)
-                        return ack.result in ACK_OK
+                        return ack.result
         self.log("mavlink", no_ack=cmd)
-        return False
+        return None
+
+    def command(self, cmd: int, *params: float, timeout: float = 1.5, retries: int = 2) -> bool:
+        """True only if the FC acknowledged the command as accepted."""
+        return self.command_result(cmd, *params, timeout=timeout, retries=retries) in ACK_OK
 
     def set_mode(self, mode: str) -> bool:
         number = mavutil.mode_mapping_byname(self.mav_type).get(mode)
         if number is None:
             raise ValueError(f"unknown flight mode {mode!r}")
-        prev = self.commanded_mode
+        prev, prev_expected = self.commanded_mode, self._expected_modes
+        # Until a heartbeat confirms the new mode, the FC may still show the one it is leaving.
+        self._expected_modes = {m for m in (prev, self.tel.mode, mode) if m}
         self.commanded_mode, self.t_mode_commanded = mode, time.monotonic()
-        ok = self.command(ml.MAV_CMD_DO_SET_MODE, ml.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, number)
+        result = self.command_result(ml.MAV_CMD_DO_SET_MODE, ml.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, number)
+        ok = result in ACK_OK
+        self.last_mode_denied = result is not None and not ok
         if not ok:
+            # Keep `mode` expected: with only the ACK lost, the FC may still switch to it, and that
+            # must not be taken for someone else's mode change.
             self.commanded_mode = prev
+            self._expected_modes = {m for m in prev_expected | {self.tel.mode, mode} if m}
         return ok
 
     def arm(self) -> bool:
@@ -260,7 +378,9 @@ class MavVehicle(Vehicle):
         return self.command(ml.MAV_CMD_COMPONENT_ARM_DISARM, 0, timeout=3.0)
 
     def takeoff(self, alt_m: float) -> bool:
-        return self.command(ml.MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, 0, 0, alt_m)
+        # Not retried: a second TAKEOFF reaching a copter that already lifted off is refused, which
+        # would look like a failed takeoff mid-climb. Takeoff confirms the climb from telemetry.
+        return self.command(ml.MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, 0, 0, alt_m, timeout=3.0, retries=0)
 
     def goto(self, lat, lon, alt_rel, yaw_deg=None, yaw_rate_dps=None):
         """GUIDED position target (altitude above home). Optionally hold a heading or turn at a rate."""
@@ -281,7 +401,15 @@ class MavVehicle(Vehicle):
         return self.command(ml.MAV_CMD_DO_CHANGE_SPEED, 1, ms, -1)
 
     def set_servo(self, channel: int, pwm: int) -> bool:
+        """Only works on an output with SERVOn_FUNCTION 0 (disabled) or 1 (RCPassThru); ArduPilot
+        refuses it on an output assigned to anything else (e.g. 28 = gripper)."""
         return self.command(ml.MAV_CMD_DO_SET_SERVO, channel, pwm)
+
+    def gripper(self, release: bool) -> bool:
+        """ArduPilot gripper (GRIP_ENABLE=1, SERVOn_FUNCTION=28): release or grab, using the
+        GRIP_RELEASE / GRIP_GRAB PWMs set on the FC."""
+        return self.command(ml.MAV_CMD_DO_GRIPPER, 1,
+                            ml.GRIPPER_ACTION_RELEASE if release else ml.GRIPPER_ACTION_GRAB)
 
     def request_home(self) -> bool:
         return (self.command(ml.MAV_CMD_REQUEST_MESSAGE, ml.MAVLINK_MSG_ID_HOME_POSITION, timeout=1.0, retries=1)

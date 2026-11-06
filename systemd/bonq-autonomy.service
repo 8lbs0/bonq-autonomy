@@ -1,20 +1,25 @@
 # Mission autonomy: MAVLink to the FC on UART0 + operator page on :8081. Never arms by itself -
 # it waits in IDLE for Start on the operator page. Needs bonq-vision publishing for target missions.
 #   sudo systemctl enable --now bonq-autonomy     journalctl -u bonq-autonomy -f
+# Operator page: http://<pi>:8081/?token=<BONQ_TOKEN from /etc/default/bonq-autonomy>
 [Unit]
 Description=BONQ autonomy (state machine + MAVLink)
 After=network-online.target bonq-vision.service
-Wants=network-online.target
+Wants=network-online.target bonq-vision.service
 
 [Service]
 User=@USER@
 WorkingDirectory=@REPO@
+# BONQ_TOKEN=... (written by scripts/setup_pi.sh): required on Start / Abort / Land / Reset.
+EnvironmentFile=/etc/default/bonq-autonomy
 ExecStart=@REPO@/.venv/bin/bonq-auto run @MISSION@ --connect /dev/ttyAMA0 --baud 921600 --wait 600
-# Stopping the service in flight commands RTL before exiting (see cli.cmd_run)
+# Stopping the service in flight commands RTL (LAND mid-descent) before exiting (see cli.cmd_run).
 KillSignal=SIGINT
 TimeoutStopSec=15
-Restart=on-failure
-RestartSec=3
+# Always come back, even after a clean exit: a restarted instance that finds the aircraft flying in
+# GUIDED / AUTO takes it to FAILSAFE (RTL) instead of leaving it holding a stale target.
+Restart=always
+RestartSec=2
 
 [Install]
 WantedBy=multi-user.target

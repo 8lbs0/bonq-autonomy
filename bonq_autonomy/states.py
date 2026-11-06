@@ -10,6 +10,10 @@ The Pi only steers through ArduPilot modes: AUTO flies the uploaded route, GUIDE
 targets for search / approach / drop, RTL and LAND bring it down. ArduPilot's own failsafes (RC
 loss, its geofence, EKF) stay armed underneath; if the FC changes mode on its own, or the pilot does
 from the transmitter, we notice and stop commanding (PILOT_OVERRIDE).
+
+If autonomy starts (or restarts, e.g. after a crash) while the aircraft is already flying, IDLE does
+not sit there: an aircraft in GUIDED / AUTO has nobody steering it and goes to FAILSAFE; in any other
+mode the pilot or the FC has it, and we watch (PILOT_OVERRIDE) until it lands.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ from dataclasses import dataclass
 
 from . import geo
 from .fsm import Context, State, Transition
+from .vehicle import IN_AIR, LANDED_UNKNOWN, ON_GROUND, TAKING_OFF
 from .vision import vision_age
 
 # ---- helpers ---------------------------------------------------------------------------------
@@ -36,8 +41,35 @@ def arrived(ctx: Context, lat: float, lon: float, alt: float, tol_h: float, tol_
 
 
 def ensure_mode(ctx: Context, mode: str) -> bool:
+    """Put the FC in `mode` unless it is already there. If someone else has just changed the mode
+    (pilot, FC failsafe), send nothing: the override guard hands over on the next tick, and a mode
+    command now would silently undo the pilot's switch."""
     v = ctx.vehicle
-    return v.commanded_mode == mode and v.tel.mode == mode or v.set_mode(mode)
+    if v.commanded_mode == mode and v.tel.mode == mode:
+        return True
+    if v.mode_is_foreign():
+        return True
+    return v.set_mode(mode)
+
+
+def payload_command(ctx: Context, release: bool) -> bool:
+    """Open (release) or close (hold) the payload release, by the mission's method."""
+    p, v = ctx.mission.payload, ctx.vehicle
+    if p.method == "servo":
+        return v.set_servo(p.servo, p.release_pwm if release else p.hold_pwm)
+    return v.gripper(release)
+
+
+def flying_unattended(ctx: Context) -> Transition | None:
+    """For the ground states: the aircraft is in the air although we think we are not flying it
+    (autonomy restarted mid-flight, or a pilot took off by hand)."""
+    t = ctx.vehicle.tel
+    if not t.flying():
+        return None
+    if t.mode in ("GUIDED", "AUTO"):
+        return Transition("FAILSAFE", f"aircraft flying in {t.mode} with nothing steering it (autonomy restarted?)")
+    return Transition("PILOT_OVERRIDE", f"aircraft flying in {t.mode or '?'} under pilot / FC control",
+                      {"mode": t.mode})
 
 
 class Every:
@@ -143,6 +175,9 @@ class Idle(State):
     name, airborne = "IDLE", False
 
     def tick(self, ctx):
+        tr = flying_unattended(ctx)
+        if tr:
+            return tr
         if ctx.take_request("start"):
             problems = ctx.mission.problems()
             if problems:
@@ -159,12 +194,16 @@ class Preflight(State):
 
     def enter(self, ctx, **_):
         m, v = ctx.mission, ctx.vehicle
+        self.checks = {}
         keep = {k: ctx.data[k] for k in ("last_error",) if k in ctx.data}
         ctx.data.clear()
         ctx.data.update(keep)
         self.set_timeout(ctx, m.preflight_timeout_s)
         self.static = {}
         self.home_retry = Every(2.0)
+        self.hold_retry = Every(2.0)
+        if m.kind == "payload":  # the release must be closed before the motors start
+            self.static["payload_secured"] = payload_command(ctx, release=False)
         if m.fence.polygon and m.fence.upload:
             ok = v.upload_fence(m.fence.polygon)
             for name, value in (("FENCE_TYPE", 5),  # max altitude + polygon
@@ -178,13 +217,15 @@ class Preflight(State):
             last = v.upload_route(route, m.cruise_alt_m, m.cruise_speed_ms)
             ctx.data["route_last_seq"] = last
             self.static["route_uploaded"] = last >= 0
-        self.checks = {}
         return None
 
     def tick(self, ctx):
         v, m, t, now = ctx.vehicle, ctx.mission, ctx.vehicle.tel, ctx.now()
+        f = m.failsafe
         if t.home is None and self.home_retry.due(now):
             v.request_home()
+        if self.static.get("payload_secured") is False and self.hold_retry.due(now):
+            self.static["payload_secured"] = payload_command(ctx, release=False)
         c = dict(self.static)
         c["fc_link"] = now - t.t_heartbeat < m.failsafe.link_timeout_s
         c["telemetry_fresh"] = now - t.t_position < 1.5
@@ -192,10 +233,15 @@ class Preflight(State):
         c["gps"] = t.gps_fix >= 3 and t.sats >= m.failsafe.min_sats
         c["ekf"] = t.ekf_ok is not False
         c["home"] = t.home is not None
-        c["battery"] = t.battery_pct is None or t.battery_pct >= m.failsafe.min_battery_pct + 10
+        cell = t.cell_voltage(f.cells)
+        c["battery_voltage"] = cell is not None and cell >= f.preflight_min_cell_v
+        c["battery"] = t.battery_pct is None or t.battery_pct >= f.min_battery_pct + 10
         c["inside_fence"] = t.lat is not None and (not m.fence.polygon or geo.point_in_polygon(t.lat, t.lon, m.fence.polygon))
         if m.needs_target:
-            c["vision"] = ctx.vision is not None and vision_age(ctx.vision, now) < m.failsafe.vision_timeout_s
+            frame = ctx.vision.latest() if ctx.vision else None
+            c["vision"] = frame is not None and vision_age(ctx.vision, now) < f.vision_timeout_s
+            # no f_px = bonq-vision runs without --hfov: no bearings, every detection would be dropped
+            c["vision_bearings"] = frame is not None and frame.f_px is not None
         self.checks = c
         if all(c.values()):
             return Transition("TAKEOFF", "preflight checks passed")
@@ -216,20 +262,34 @@ class Preflight(State):
 class Takeoff(State):
     name = "TAKEOFF"
 
+    CONFIRM_S = 3.0
+
     def enter(self, ctx, **_):
         v, alt = ctx.vehicle, ctx.mission.takeoff_alt_m
         if not v.set_mode("GUIDED"):
             return Transition("IDLE", "FC refused GUIDED")
         if not v.arm():
             return Transition("IDLE", "FC refused to arm (see FC messages)")
-        if not v.takeoff(alt):
-            v.disarm()
-            return Transition("IDLE", "FC refused takeoff")
+        # A lost ACK is not a refusal: whether we are climbing is decided from telemetry in tick().
+        self.confirmed = v.takeoff(alt)
+        self.t_cmd = ctx.now()
         self.set_timeout(ctx, 30 + alt / 1.0)
         return None
 
     def tick(self, ctx):
-        t = ctx.vehicle.tel
+        v, t = ctx.vehicle, ctx.vehicle.tel
+        if not self.confirmed:
+            if t.landed_state in (TAKING_OFF, IN_AIR) or (t.alt_rel is not None and t.alt_rel > 0.5):
+                self.confirmed = True
+                ctx.log("takeoff", note="takeoff not acknowledged, but the aircraft is climbing")
+            elif ctx.now() - self.t_cmd > self.CONFIRM_S:
+                on_ground = t.landed_state == ON_GROUND or (t.landed_state == LANDED_UNKNOWN
+                                                            and t.alt_rel is not None and t.alt_rel < 0.3)
+                if on_ground:  # never disarm anything that might be off the ground
+                    v.disarm()
+                    return Transition("IDLE", "FC refused takeoff (still on the ground)")
+                return Transition("FAILSAFE", "takeoff not confirmed", {"action": "LAND"})
+            return None
         if t.alt_rel is not None and t.alt_rel >= 0.9 * ctx.mission.takeoff_alt_m:
             return Transition("HOVER", "takeoff altitude reached",
                               {"then": "NAV_WAYPOINTS", "seconds": ctx.mission.hover_s})
@@ -272,12 +332,18 @@ class NavWaypoints(State):
         route = m.route()
         dist = horiz_dist(ctx, *route[0]) + sum(geo.distance_m(*a, *b) for a, b in zip(route, route[1:]))
         self.set_timeout(ctx, 60 + 2 * dist / max(m.cruise_speed_ms, 1.0))
-        if not ctx.vehicle.set_mode("AUTO"):
+        self.last_point = route[-1]
+        if not ensure_mode(ctx, "AUTO"):
             return Transition("FAILSAFE", "FC refused AUTO")
         return None
 
     def tick(self, ctx):
-        if ctx.vehicle.tel.mission_reached >= self.last_seq:
+        t, m = ctx.vehicle.tel, ctx.mission
+        # MISSION_ITEM_REACHED is sent once, not streamed: if that one message is lost, being at the
+        # last waypoint while the FC says it is the current item means the same thing.
+        at_last = (t.mission_current == self.last_seq
+                   and arrived(ctx, *self.last_point, m.cruise_alt_m, tol_h=3.0, tol_v=2.0))
+        if t.mission_reached >= self.last_seq or at_last:
             if ctx.mission.needs_target:
                 return Transition("TARGET_SEARCH", "reached the search area")
             return Transition("RETURN_HOME", "course complete")
@@ -423,12 +489,14 @@ class TargetId(State):
 
 
 class PayloadDrop(State):
-    """Hover steady over the target at drop altitude, open the release servo, close it again."""
+    """Hover steady over the target at drop altitude, open the release, close it again. The release
+    command is re-sent until the FC accepts it; if it never does, we come home and say so."""
     name = "PAYLOAD_DROP"
 
     def enter(self, ctx, target=None, **_):
         self.lat, self.lon = target
         self.t_steady = self.t_release = None
+        self.attempts = 0
         self.resend = Every(1.0)
         self.set_timeout(ctx, 90)
         if not ensure_mode(ctx, "GUIDED"):
@@ -443,12 +511,20 @@ class PayloadDrop(State):
             steady = arrived(ctx, self.lat, self.lon, p.drop_alt_m, p.arrive_tol_m) and v.tel.ground_speed < 0.5
             self.t_steady = (self.t_steady or now) if steady else None
             if self.t_steady and now - self.t_steady >= p.settle_s:
-                ok = v.set_servo(p.servo, p.release_pwm)
-                self.t_release = now
-                ctx.data["payload"] = {"released": ok, "miss_m": round(horiz_dist(ctx, self.lat, self.lon), 2)}
-                ctx.log("payload", **ctx.data["payload"])
+                ok = payload_command(ctx, release=True)
+                self.attempts += 1
+                miss = round(horiz_dist(ctx, self.lat, self.lon), 2)
+                if ok:
+                    self.t_release = now
+                    ctx.data["payload"] = {"released": True, "miss_m": miss, "attempts": self.attempts}
+                    ctx.log("payload", **ctx.data["payload"])
+                elif self.attempts >= p.release_attempts:
+                    ctx.data["payload"] = {"released": False, "attempts": self.attempts}
+                    ctx.log("payload", **ctx.data["payload"])
+                    return Transition("RETURN_HOME", f"FC refused the payload release {self.attempts} times: "
+                                                     "payload NOT dropped (check GRIP_* / SERVOn_FUNCTION)")
         elif now - self.t_release >= 2.0:
-            v.set_servo(p.servo, p.hold_pwm)
+            payload_command(ctx, release=False)
             return Transition("RETURN_HOME", "payload released")
         return None
 
@@ -477,13 +553,25 @@ class Strike(State):
             steady = arrived(ctx, self.lat, self.lon, s.approach_alt_m, s.arrive_tol_m) and v.tel.ground_speed < 0.5
             self.t_steady = (self.t_steady or now) if steady else None
             if self.t_steady and now - self.t_steady >= 1.0:
+                if v.mode_is_foreign():
+                    return None  # pilot / FC just took over: the override guard hands over
                 if not v.set_mode("LAND"):
                     return Transition("FAILSAFE", "FC refused LAND")
                 self.phase = "descend"
+                # its own deadline: a long align in wind must not time out the descent near the ground
+                self.set_timeout(ctx, 30 + s.approach_alt_m / 0.5)
         elif not v.tel.armed:
             ctx.data["strike"] = {"miss_m": round(horiz_dist(ctx, self.lat, self.lon), 2)}
             return Transition("DONE", f"strike complete, {ctx.data['strike']['miss_m']} m from target")
         return None
+
+    def on_timeout(self, ctx):
+        if self.phase == "descend":
+            return Transition("FAILSAFE", "strike descent took too long", {"action": "LAND"})
+        return Transition("FAILSAFE", "could not line up over the target")
+
+    def status(self, ctx):
+        return {"phase": self.phase}
 
 
 class ReturnHome(State):
@@ -491,7 +579,7 @@ class ReturnHome(State):
 
     def enter(self, ctx, **_):
         self.set_timeout(ctx, 900)
-        if not ctx.vehicle.set_mode(ctx.mission.end):
+        if not ensure_mode(ctx, ctx.mission.end):
             return Transition("FAILSAFE", f"FC refused {ctx.mission.end}", {"action": "LAND"})
         return None
 
@@ -525,12 +613,16 @@ class Failsafe(State):
     """Hand the aircraft to an ArduPilot recovery mode (RTL or LAND) and stop steering.
 
     The mode is commanded until the FC acknowledges it, then never again: if the FC or the pilot
-    later picks something else (e.g. the FC's own battery failsafe chooses LAND), that wins."""
+    later picks something else (e.g. the FC's own battery failsafe chooses LAND), that wins.
+    If the FC explicitly refuses RTL (no home, no position), LAND is tried instead - an unanswered
+    command (link down) is just retried."""
     name, airborne = "FAILSAFE", False
+    MAX_REFUSALS = 2
 
     def enter(self, ctx, action=None, **_):
         self.action = action or ctx.mission.failsafe.action
         self.accepted = False
+        self.refusals = 0
         self.retry = Every(1.0)
         return None
 
@@ -540,10 +632,16 @@ class Failsafe(State):
             return Transition("DONE", f"failsafe {self.action}: on the ground")
         if not self.accepted and self.retry.due(ctx.now()):
             self.accepted = v.set_mode(self.action)
+            if not self.accepted and v.last_mode_denied:
+                self.refusals += 1
+                if self.refusals >= self.MAX_REFUSALS and self.action != "LAND":
+                    ctx.log("failsafe", refused=self.action, fallback="LAND")
+                    ctx.data["last_error"] = [f"FC refused {self.action}: landing in place"]
+                    self.action, self.refusals = "LAND", 0
         return None
 
     def status(self, ctx):
-        return {"action": self.action, "accepted": self.accepted}
+        return {"action": self.action, "accepted": self.accepted, "refusals": self.refusals}
 
 
 class PilotOverride(State):
@@ -551,9 +649,17 @@ class PilotOverride(State):
     Autonomy sends nothing until the aircraft is on the ground."""
     name, airborne = "PILOT_OVERRIDE", False
 
-    def enter(self, ctx, mode="", **_):
+    def enter(self, ctx, mode="", restore=False, **_):
         self.mode = mode
+        v = ctx.vehicle
+        if restore and mode and v.tel.mode != mode and v.tel.mode == v.commanded_mode:
+            # One of our mode commands landed on top of the pilot's (or the FC's) choice: give it back.
+            ok = v.set_mode(mode)
+            ctx.log("override", restored=mode, ok=ok)
         return None
+
+    def status(self, ctx):
+        return {"mode": self.mode}
 
     def tick(self, ctx):
         if not ctx.vehicle.tel.armed:
@@ -565,6 +671,9 @@ class Done(State):
     name, airborne = "DONE", False
 
     def tick(self, ctx):
+        tr = flying_unattended(ctx)
+        if tr:
+            return tr
         if ctx.take_request("reset"):
             return Transition("IDLE", "operator reset")
         return None

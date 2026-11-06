@@ -10,12 +10,15 @@ Wire format, version 1 (bonq-vision `run --publish 127.0.0.1:14600`):
                      "diameter_px": 31.5, "bearing_deg": [4.1, 17.9], "range_m": 16.5}, ...]}
 
 A datagram is sent for every processed frame, detections or not, so silence means vision is down.
-Detections without `bearing_deg` (no HFOV configured) can't be located and are dropped.
+Detections without `bearing_deg` (no HFOV configured) can't be located and are dropped - and a feed
+with `f_px: null` fails PREFLIGHT, so that can't go unnoticed. Anything malformed (not an object,
+non-finite numbers, a capture time from the future) is counted and ignored; the receiver never dies.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import socket
 import threading
 import time
@@ -44,25 +47,52 @@ class VisionFrame:
     sightings: tuple[Sighting, ...]
 
 
+def _finite(x) -> float:
+    v = float(x)
+    if not math.isfinite(v):
+        raise ValueError(f"non-finite number {x!r}")
+    return v
+
+
 def parse(data: bytes) -> VisionFrame:
     """Decode one datagram. Raises ValueError on anything malformed."""
     try:
         d = json.loads(data)
+        if not isinstance(d, dict):
+            raise ValueError(f"not a JSON object: {type(d).__name__}")
         if d.get("v") != 1:
             raise ValueError(f"unsupported version {d.get('v')!r}")
+        dets = d.get("detections") or []
+        if not isinstance(dets, list):
+            raise ValueError("detections is not a list")
         sightings = []
-        for det in d.get("detections") or []:
+        for det in dets:
+            if not isinstance(det, dict):
+                raise ValueError("a detection is not an object")
             label = str(det.get("label", ""))
             b = det.get("bearing_deg")
             if label not in CONFIRMED_LABELS | CANDIDATE_LABELS or not b:
                 continue
-            sightings.append(Sighting(label, label in CONFIRMED_LABELS, float(det.get("score", 0.0)),
-                                      (float(b[0]), float(b[1])), float(det.get("diameter_px", 0.0))))
+            if not isinstance(b, (list, tuple)) or len(b) != 2:
+                raise ValueError(f"bearing_deg must be [right, down], got {b!r}")
+            bx, by = _finite(b[0]), _finite(b[1])
+            if not (-90 < bx < 90 and -90 < by < 90):
+                raise ValueError(f"bearing_deg out of range: {b!r}")
+            diameter = _finite(det.get("diameter_px", 0.0))
+            sightings.append(Sighting(label, label in CONFIRMED_LABELS, _finite(det.get("score", 0.0)),
+                                      (bx, by), max(diameter, 0.0)))
         sightings.sort(key=lambda s: (not s.confirmed, -s.score))
         f_px = d.get("f_px")
-        return VisionFrame(float(d["t_mono"]), int(d["seq"]), int(d["w"]), int(d["h"]),
-                           float(f_px) if f_px else None, tuple(sightings))
-    except (KeyError, TypeError, IndexError, json.JSONDecodeError) as e:
+        f_px = _finite(f_px) if f_px is not None else None
+        if f_px is not None and f_px <= 0:
+            raise ValueError(f"f_px must be positive, got {f_px}")
+        w, h = int(d["w"]), int(d["h"])
+        if w <= 0 or h <= 0:
+            raise ValueError(f"bad frame size {w}x{h}")
+        return VisionFrame(_finite(d["t_mono"]), int(d["seq"]), w, h, f_px, tuple(sightings))
+    except ValueError as e:
+        raise ValueError(f"bad vision packet: {e}") from None
+    except (KeyError, TypeError, IndexError, AttributeError, OverflowError, RecursionError) as e:
         raise ValueError(f"bad vision packet: {e!r}") from None
 
 
@@ -81,6 +111,7 @@ class UdpVision(VisionSource):
         self.sock.settimeout(0.2)
         self.port = self.sock.getsockname()[1]
         self.bad_packets = 0
+        self.clock_errors = 0        # capture times in the future: sender on another clock
         self.socket_errors = 0
         self.frames = 0
         self._latest: VisionFrame | None = None
@@ -102,8 +133,13 @@ class UdpVision(VisionSource):
                 continue
             try:
                 frame = parse(data)
-            except ValueError:
+            except Exception:  # noqa: BLE001 - one bad datagram must never stop the receiver
                 self.bad_packets += 1
+                continue
+            if frame.t > time.monotonic() + 1.0:
+                # t_mono is the sender's monotonic clock: only meaningful on the same machine. A
+                # frame "from the future" would never look stale, so it is refused.
+                self.clock_errors += 1
                 continue
             if self._latest is None or frame.seq != self._latest.seq:
                 self._latest = frame

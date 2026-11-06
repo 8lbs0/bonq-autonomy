@@ -2,8 +2,12 @@
 
     GET  /              operator page: live map + state + Start / Abort (RTL) / Land / Reset
     GET  /status        JSON snapshot (what the page draws)
-    POST /cmd/<name>    start | abort | land | reset      (header X-Token if --token is set)
+    POST /cmd/<name>    start | abort | land | reset      (header X-Token when a token is set)
     POST /sim/<fault>   simulator only: inject a fault (GPS glitch, low battery, link drop, ...)
+
+`bonq-auto run` always has a token (--token, $BONQ_TOKEN, or a random one printed at start): open
+the page as http://<pi>:8081/?token=<token>. POSTs carrying an Origin header from another site are
+refused, so a web page open in the operator's browser can't press Start.
 
 The map is drawn in local metres around home with no map tiles, so it works with no internet at
 the field. The RC transmitter's mode switch and kill switch remain the primary safety controls -
@@ -14,7 +18,9 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import threading
+from urllib.parse import urlsplit
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -185,7 +191,8 @@ function panel() {
     ['Battery', t.battery_pct == null ? '-' : t.battery_pct + ' %', t.battery_pct != null && t.battery_pct < 30 ? 'bad' : ''],
     ['GPS', `fix ${t.gps_fix}, ${t.sats} sats`, t.gps_fix >= 3 ? 'ok' : 'bad'],
     ['FC link', t.link_age_s + ' s', t.link_age_s < 2 ? 'ok' : 'bad'],
-    ['Vision', S.vision_age_s == null ? 'not used' : S.vision_age_s + ' s', S.vision_age_s == null || S.vision_age_s < 1 ? 'ok' : 'bad'],
+    ['Battery voltage', t.voltage == null ? '-' : t.voltage.toFixed(2) + ' V'],
+    ['Vision', !S.vision_used ? 'not used' : (S.vision_age_s == null ? 'no frames yet' : S.vision_age_s + ' s'), !S.vision_used || (S.vision_age_s != null && S.vision_age_s < 1) ? 'ok' : 'bad'],
   ]);
   const d = S.detail || {}, list = [];
   if (d.checks) Object.entries(d.checks).forEach(([k, v]) => list.push([k.replace(/_/g, ' '), v ? '✓' : '✗', v ? 'ok' : 'bad']));
@@ -241,6 +248,22 @@ poll();
 </script></body></html>"""
 
 
+def _json_safe(x):
+    """Strict JSON: inf / nan (e.g. vision age before the first frame) become null, which a browser's
+    JSON.parse accepts - `Infinity` would make the page show "no connection"."""
+    if isinstance(x, float):
+        return x if math.isfinite(x) else None
+    if isinstance(x, dict):
+        return {k: _json_safe(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_json_safe(v) for v in x]
+    return x
+
+
+def to_json(obj) -> bytes:
+    return json.dumps(_json_safe(obj), default=str, allow_nan=False).encode()
+
+
 def serve(autonomy, host: str = "0.0.0.0", port: int = 8081, token: str | None = None,
           actions: dict | None = None) -> ThreadingHTTPServer:
     """`actions`: name -> (label, callable), exposed as POST /sim/<name> (simulator fault injection)."""
@@ -263,17 +286,23 @@ def serve(autonomy, host: str = "0.0.0.0", port: int = 8081, token: str | None =
             if path == "/":
                 self._send(HTTPStatus.OK, PAGE.encode(), "text/html; charset=utf-8")
             elif path == "/status":
-                st = autonomy.status()
+                st = dict(autonomy.status())
                 if st.get("sim") is not None:
-                    st["sim"]["actions"] = [[k, v[0]] for k, v in actions.items()]
-                self._send(HTTPStatus.OK, json.dumps(st, default=str).encode(), "application/json")
+                    st["sim"] = {**st["sim"], "actions": [[k, v[0]] for k, v in actions.items()]}
+                self._send(HTTPStatus.OK, to_json(st), "application/json")
             else:
                 self._send(HTTPStatus.NOT_FOUND, b"not found")
 
+        def _cross_site(self) -> bool:
+            origin = self.headers.get("Origin")
+            return bool(origin) and origin != "null" and urlsplit(origin).netloc != self.headers.get("Host", "")
+
         def do_POST(self):
             path = self.path.split("?")[0]
+            if self._cross_site():
+                return self._send(HTTPStatus.FORBIDDEN, b"cross-site request refused")
             if token and not hmac.compare_digest(self.headers.get("X-Token", ""), token):
-                return self._send(HTTPStatus.FORBIDDEN, b"bad token")
+                return self._send(HTTPStatus.FORBIDDEN, b"bad token (open the page with ?token=...)")
             if path.startswith("/cmd/"):
                 ok = autonomy.request(path[len("/cmd/"):])
                 return self._send(HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST, b"queued" if ok else b"unknown command")

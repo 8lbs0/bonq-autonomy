@@ -1,6 +1,30 @@
-# BONQ-specific parameters on top of ArduPilot's SITL copter defaults
-SERVO9_FUNCTION 0      # payload release output, driven by DO_SET_SERVO from autonomy
-RNGFND1_TYPE 100       # simulated downward rangefinder (stands in for the TF-Luna)
+# BONQ-specific parameters on top of ArduPilot's SITL copter defaults. Mirrors params/bonq_fc.param
+# wherever autonomy depends on it (tests/test_params.py checks that), so SITL tests the real setup.
+# payload release: servo gripper on output 9, MAV_CMD_DO_GRIPPER from autonomy
+GRIP_ENABLE 1
+GRIP_TYPE 1
+SERVO9_FUNCTION 28
+# simulated downward rangefinder (stands in for the TF-Luna)
+RNGFND1_TYPE 100
 RNGFND1_ORIENT 25
-RNGFND1_MAX 8          # TF-Luna: ~8 m max
+RNGFND1_MAX 8
 RNGFND1_MIN 0.2
+# 6S 3500 mAh pack, battery failsafe low -> RTL, critical -> LAND (SITL's default battery is 3S)
+SIM_BATT_VOLTAGE 25.2
+SIM_BATT_CAP_AH 3.5
+BATT_CAPACITY 3500
+BATT_ARM_VOLT 23.4
+BATT_LOW_VOLT 21.0
+BATT_CRT_VOLT 20.4
+BATT_LOW_MAH 1050
+BATT_CRT_MAH 525
+BATT_FS_LOW_ACT 2
+BATT_FS_CRT_ACT 1
+# flight-mode switch, as on the FC
+FLTMODE_CH 5
+FLTMODE1 5
+FLTMODE2 5
+FLTMODE3 2
+FLTMODE4 2
+FLTMODE5 6
+FLTMODE6 9
