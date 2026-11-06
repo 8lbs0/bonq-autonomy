@@ -5,7 +5,8 @@ name: sim payload drop
 takeoff_alt_m: 15
 cruise_alt_m: 30
 cruise_speed_ms: 8
-camera_pitch_deg: 45          # camera mount, degrees below the nose (measure it on the airframe)
+camera_pitch_deg: 45          # REQUIRED: camera mount, degrees below the nose, 90 = straight down.
+                              # 45 is the simulator's; measure the real one on the airframe.
 waypoints: []                 # optional route before the search area
 search:
   center: [32.781349, -117.068395]   # approximate target location from the organisers
@@ -22,9 +23,9 @@ target:
   approach_alt_m: 20
 payload:
   drop_alt_m: 10
-  servo: 9                    # FC output; set SERVO9_FUNCTION = 0 so DO_SET_SERVO controls it
-  release_pwm: 1900
-  hold_pwm: 1100
+  method: gripper             # DO_GRIPPER: FC output SERVO9_FUNCTION = 28, GRIP_ENABLE = 1 (params/bonq_fc.param);
+                              # the PWMs are the FC's GRIP_RELEASE / GRIP_GRAB. (method: servo + servo/release_pwm/
+                              # hold_pwm needs SERVOn_FUNCTION = 0 instead.)
   settle_s: 2.0
 end: RTL
 fence:

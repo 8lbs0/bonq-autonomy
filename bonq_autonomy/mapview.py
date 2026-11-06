@@ -25,7 +25,7 @@ def footprint(auto) -> list | None:
     """Ground outline of the camera's view, from the latest frame's geometry and the current pose."""
     frame = auto.vision.latest() if auto.vision else None
     t, now = auto.vehicle.tel, time.monotonic()
-    if frame is None or not frame.f_px or t.lat is None:
+    if frame is None or not frame.f_px or t.lat is None or auto.mission.camera_pitch_deg is None:
         return None
     agl = t.agl(now)
     if not agl or agl < 0.5:

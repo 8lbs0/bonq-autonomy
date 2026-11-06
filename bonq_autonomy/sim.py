@@ -1,10 +1,13 @@
-"""Built-in simulator: a fake ArduCopter that speaks real MAVLink over UDP, and a fake camera.
+"""Built-in simulator: a fake ArduCopter that speaks real MAVLink over TCP, and a fake camera.
 
 Enough of ArduCopter's behaviour to exercise the whole autonomy stack end to end on a laptop:
 modes (GUIDED, AUTO, LOITER, RTL, LAND, STABILIZE...), arming, takeoff, position targets with yaw /
-yaw rate, AUTO missions with MISSION_ITEM_REACHED, mission + fence upload, parameters, servo
-commands, its own geofence breach -> RTL, battery drain, and fault injection (GPS glitch, link drop,
-pilot mode change). Kinematics are a point mass with speed / climb / acceleration limits.
+yaw rate, AUTO missions with MISSION_ITEM_REACHED, mission + fence upload, parameters, the gripper
+(DO_GRIPPER) and servo commands - refused on an output assigned to a function, like ArduPilot -,
+the transmitter's flight-mode switch (RC_CHANNELS), its own geofence breach -> RTL, battery drain,
+and fault injection (GPS glitch, link drop, pilot mode change, refused modes, lost ACKs).
+Kinematics are a point mass with speed / climb / acceleration limits. The parameters mirror the real
+FC's (params/bonq_fc.param) where autonomy depends on them.
 
 It is NOT ArduPilot SITL. Use SITL (same --connect, e.g. tcp:127.0.0.1:5760) before flying.
 It listens on TCP like SITL does (pymavlink's udpout binds to its destination port on Windows, so
@@ -35,6 +38,11 @@ MODES = {name: num for num, name in mavutil.mode_mapping_acm.items()}
 ARMABLE = {"GUIDED", "LOITER", "STABILIZE", "ALT_HOLD", "POSHOLD"}
 HOLDING = {"LOITER", "STABILIZE", "ALT_HOLD", "POSHOLD", "BRAKE"}
 HOME_AMSL = 100.0
+# Flight-mode switch positions (FLTMODE1..6, as in params/bonq_fc.param) and a PWM in each band.
+# The switch starts low (LOITER), where it sits while autonomy flies.
+FLTMODES = ("LOITER", "LOITER", "ALT_HOLD", "ALT_HOLD", "RTL", "LAND")
+SWITCH_PWM = (1100, 1300, 1425, 1555, 1685, 1850)
+CELLS = 6
 
 
 class SimVehicle:
@@ -58,9 +66,16 @@ class SimVehicle:
         self.fence: list = []
         self.rtl_phase = None
         self.params = {"FENCE_ENABLE": 0.0, "FENCE_TYPE": 7.0, "FENCE_ALT_MAX": 100.0, "FENCE_ACTION": 1.0,
-                       "RTL_ALT": 1500.0, "WPNAV_SPEED": speed_ms * 100}
+                       "RTL_ALT": 1500.0, "WPNAV_SPEED": speed_ms * 100,
+                       "GRIP_ENABLE": 1.0, "SERVO9_FUNCTION": 28.0,      # payload release = gripper, as on the FC
+                       "FLTMODE_CH": 5.0,
+                       **{f"FLTMODE{i + 1}": float(MODES[m]) for i, m in enumerate(FLTMODES)}}
         self.servo: dict[int, int] = {}
         self.servo_log: list[tuple[float, int, int, float, float]] = []  # (t, ch, pwm, lat, lon)
+        self.gripper_log: list[tuple[float, str, float, float]] = []      # (t, "release" | "grab", lat, lon)
+        self.rc_mode_pwm = SWITCH_PWM[0]
+        self.deny_modes: set[str] = set()       # fault injection: refuse these modes (e.g. RTL without home)
+        self.drop_acks: dict[int, int] = {}     # fault injection: command id -> number of ACKs to swallow
         self.battery = 100.0
         self.drain = battery_drain_pct_min / 60.0
         self.gps_fix, self.sats = 3, 14
@@ -92,7 +107,16 @@ class SimVehicle:
                     "yaw": self.yaw, "armed": self.armed, "mode": self.mode}
 
     def pilot_set_mode(self, mode: str):
-        """As if the pilot flipped the transmitter's mode switch."""
+        """As if the pilot flipped the transmitter's mode switch (the switch moves too when `mode` is
+        one of its positions)."""
+        with self._lock:
+            if mode in FLTMODES:
+                self.rc_mode_pwm = SWITCH_PWM[FLTMODES.index(mode)]
+            self._set_mode(mode)
+
+    def force_mode(self, mode: str):
+        """The FC changes mode with the switch staying put - e.g. a companion's mode command landing
+        right after a pilot's switch flip."""
         with self._lock:
             self._set_mode(mode)
 
@@ -151,6 +175,9 @@ class SimVehicle:
     # ---- MAVLink in --------------------------------------------------------------------------
 
     def _ack(self, cmd, result):
+        if self.drop_acks.get(cmd, 0) > 0:
+            self.drop_acks[cmd] -= 1
+            return
         self.conn.mav.command_ack_send(cmd, result)
 
     def _text(self, text: str, severity=ml.MAV_SEVERITY_INFO):
@@ -236,10 +263,25 @@ class SimVehicle:
             self._ack(c, OK if ok else ml.MAV_RESULT_FAILED)
         elif c == ml.MAV_CMD_DO_SET_MODE:
             name = mavutil.mode_mapping_acm.get(int(m.param2))
-            self._ack(c, OK if name and self._set_mode(name) else NO)
+            if name in self.deny_modes:
+                self._text(f"Flight mode change failed: {name}", ml.MAV_SEVERITY_WARNING)
+                self._ack(c, NO)
+            else:
+                self._ack(c, OK if name and self._set_mode(name) else NO)
         elif c == ml.MAV_CMD_DO_SET_SERVO:
-            self.servo[int(m.param1)] = int(m.param2)
-            self.servo_log.append((now, int(m.param1), int(m.param2), self.lat, self.lon))
+            ch = int(m.param1)
+            if self.params.get(f"SERVO{ch}_FUNCTION", 0.0) not in (0.0, 1.0):
+                self._ack(c, ml.MAV_RESULT_FAILED)   # ArduPilot: output is assigned to a function
+                return
+            self.servo[ch] = int(m.param2)
+            self.servo_log.append((now, ch, int(m.param2), self.lat, self.lon))
+            self._ack(c, OK)
+        elif c == ml.MAV_CMD_DO_GRIPPER:
+            if not self.params.get("GRIP_ENABLE"):
+                self._ack(c, ml.MAV_RESULT_FAILED)
+                return
+            action = "release" if int(m.param2) == ml.GRIPPER_ACTION_RELEASE else "grab"
+            self.gripper_log.append((now, action, self.lat, self.lon))
             self._ack(c, OK)
         elif c == ml.MAV_CMD_DO_CHANGE_SPEED:
             self.speed = m.param2 if m.param2 > 0 else self.speed
@@ -374,15 +416,24 @@ class SimVehicle:
                                  int((HOME_AMSL + self.alt) * 1000), 80, 120, int(math.hypot(self.vn, self.ve) * 100 * self.speedup),
                                  0, self.sats)
         if self._due("sys", 2, now):
-            mav.sys_status_send(0, 0, 0, 200, int((14.0 + 11.2 * self.battery / 100) * 1000), 1000,
-                                int(self.battery), 0, 0, 0, 0, 0, 0)
+            volts = CELLS * (3.3 + 0.9 * self.battery / 100)       # 3.3 V/cell empty .. 4.2 full
+            mav.sys_status_send(0, 0, 0, 200, int(volts * 1000), 1000, int(self.battery), 0, 0, 0, 0, 0, 0)
         if self._due("rng", 10, now):
             d = self.alt / max(0.2, math.cos(self.roll) * math.cos(self.pitch))
             mav.distance_sensor_send(boot, 20, 4000, int(min(max(d, 0.2), 40.0) * 100), ml.MAV_DISTANCE_SENSOR_LASER,
                                      0, ml.MAV_SENSOR_ROTATION_PITCH_270, 255)
         if self._due("ext", 2, now):
-            state = ml.MAV_LANDED_STATE_IN_AIR if self.armed and self.alt > 0.3 else ml.MAV_LANDED_STATE_ON_GROUND
+            if self.armed and self.alt > 0.3:
+                state = ml.MAV_LANDED_STATE_IN_AIR
+            elif self.armed and self.goal and self.goal[2] > self.alt + 0.2:
+                state = ml.MAV_LANDED_STATE_TAKEOFF
+            else:
+                state = ml.MAV_LANDED_STATE_ON_GROUND
             mav.extended_sys_state_send(0, state)
+        if self._due("rc", 10, now):
+            ch = [1500] * 18
+            ch[int(self.params["FLTMODE_CH"]) - 1] = self.rc_mode_pwm
+            mav.rc_channels_send(boot, 16, *ch, 255)
         if self._due("ekf", 2, now):
             mav.ekf_status_report_send(1 | 2 | 4 | 8 | 16 | 32 | 256 | 512, 0.1, 0.1, 0.1, 0.1, 0.0)
         if self._due("mcur", 2, now):
@@ -423,6 +474,7 @@ class SimVision(VisionSource):
                  diameter_m: float = 1.0, decoys: list[tuple[float, float]] = (), seed: int = 0,
                  publish: tuple[str, int] | None = None):
         self.sim, self.target, self.decoys = sim, target, list(decoys)
+        cam_pitch_deg = 90.0 if cam_pitch_deg is None else cam_pitch_deg   # waypoints missions don't set it
         self.cam_pitch, self.width, self.height, self.fps = cam_pitch_deg, width, height, fps
         self.f_px = (width / 2) / math.tan(math.radians(hfov_deg) / 2)
         self.tan_h, self.tan_v = (width / 2) / self.f_px, (height / 2) / self.f_px

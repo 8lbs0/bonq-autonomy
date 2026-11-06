@@ -2,6 +2,8 @@
 
 Each guard covers the states where it matters: the flight guards apply to states with
 `airborne = True`, and leave RETURN_HOME / LAND alone where noted (they are already the remedy).
+While the aircraft is descending to the ground on purpose (LAND, the STRIKE descent, RETURN_HOME
+with end: LAND) nothing turns that into a climb: link loss lands, battery and fence are left to it.
 ArduPilot's own failsafes stay configured underneath; these catch problems the FC can't see (a
 bad mission, vision gone) and react before the FC's limits are reached.
 """
@@ -17,9 +19,16 @@ EXPECT_DISARM = {"RETURN_HOME", "LAND", "STRIKE"}
 MODE_GRACE_S = 3.0
 
 
+def descending(ctx: Context, st: State) -> bool:
+    """Deliberately on the way down to the ground (an RTL climb would be the wrong reaction)."""
+    return (st.name == "LAND" or (st.name == "STRIKE" and getattr(st, "phase", "") == "descend")
+            or (st.name == "RETURN_HOME" and ctx.mission.end == "LAND"))
+
+
 def operator(ctx: Context, st: State) -> Transition | None:
-    """abort -> RTL failsafe, land -> LAND where we are. On the ground, abort cancels preflight."""
-    if st.name in ("IDLE", "DONE", "PILOT_OVERRIDE"):
+    """abort -> RTL failsafe, land -> LAND where we are. On the ground, abort cancels preflight.
+    Also honoured in PILOT_OVERRIDE: an explicit operator request is a human decision too."""
+    if st.name in ("IDLE", "DONE"):
         return None
     r = ctx.take_request("abort", "land")
     if r is None:
@@ -37,20 +46,32 @@ def fc_link(ctx: Context, st: State) -> Transition | None:
     t, f, now = ctx.vehicle.tel, ctx.mission.failsafe, ctx.now()
     if not st.airborne:
         return None
+    # FAILSAFE keeps re-sending its mode until the link returns; meanwhile the FC's own failsafes
+    # (RC / GCS loss) are what protect the aircraft. Mid-descent, the mode to re-send is LAND.
+    action = "LAND" if descending(ctx, st) else f.action
     if now - t.t_heartbeat > f.link_timeout_s:
-        # FAILSAFE keeps re-sending its mode until the link returns; meanwhile the FC's own
-        # failsafes (RC / GCS loss) are what protect the aircraft.
-        return Transition("FAILSAFE", "lost the FC link", {"action": f.action})
+        return Transition("FAILSAFE", "lost the FC link", {"action": action})
     if now - t.t_position > f.link_timeout_s:
-        return Transition("FAILSAFE", "FC position telemetry stopped", {"action": f.action})
+        return Transition("FAILSAFE", "FC position telemetry stopped", {"action": action})
     return None
 
 
 def override(ctx: Context, st: State) -> Transition | None:
-    """Mode changed by someone else (pilot or FC failsafe), or disarmed mid-air (kill switch)."""
+    """Mode changed by someone else (pilot or FC failsafe), or disarmed mid-air (kill switch).
+
+    Mode events latched by the vehicle (a heartbeat showing a mode we did not command, the pilot's
+    flight-mode switch moving) fire at once, even inside the grace window after one of our own mode
+    commands - that is exactly when a pilot's switch flip can get overwritten. They are consumed on
+    every tick, so a switch moved on the ground doesn't fire later in flight."""
+    v, t, now = ctx.vehicle, ctx.vehicle.tel, ctx.now()
+    events = v.take_mode_events()
     if not st.airborne:
         return None
-    v, t, now = ctx.vehicle, ctx.vehicle.tel, ctx.now()
+    if events:
+        src, mode = events[-1]
+        who = "pilot moved the flight-mode switch" if src == "switch" else "FC changed mode"
+        return Transition("PILOT_OVERRIDE", f"{who} ({mode or '?'}) outside autonomy",
+                          {"mode": mode, "restore": True})
     if not t.armed and st.name not in EXPECT_DISARM and now - st.t_enter > MODE_GRACE_S:
         return Transition("DONE", "disarmed in flight (kill switch, crash or FC)")
     if (v.commanded_mode and t.mode and t.mode != v.commanded_mode
@@ -80,7 +101,7 @@ def gnss(ctx: Context, st: State) -> Transition | None:
 def geofence(ctx: Context, st: State) -> Transition | None:
     """Our own fence check (risk R-19), independent of the copy programmed into ArduPilot."""
     m = ctx.mission
-    if not st.airborne or st.name in RECOVERING or not m.fence.polygon:
+    if not st.airborne or st.name in RECOVERING or descending(ctx, st) or not m.fence.polygon:
         return None
     t = ctx.vehicle.tel
     if t.lat is None:
@@ -93,9 +114,21 @@ def geofence(ctx: Context, st: State) -> Transition | None:
 
 
 def battery(ctx: Context, st: State) -> Transition | None:
-    t, f = ctx.vehicle.tel, ctx.mission.failsafe
-    if st.airborne and st.name not in RECOVERING and t.battery_pct is not None and t.battery_pct < f.min_battery_pct:
+    """Remaining % (only as good as BATT_CAPACITY) or per-cell voltage held low for low_voltage_s
+    (a short sag on a climb doesn't count)."""
+    t, f, now = ctx.vehicle.tel, ctx.mission.failsafe, ctx.now()
+    if not st.airborne or st.name in RECOVERING or descending(ctx, st):
+        ctx.data.pop("t_low_voltage", None)
+        return None
+    if t.battery_pct is not None and t.battery_pct < f.min_battery_pct:
         return Transition("FAILSAFE", f"battery {t.battery_pct:.0f}%", {"action": f.action})
+    cell = t.cell_voltage(f.cells)
+    if cell is None or cell >= f.min_cell_v:
+        ctx.data.pop("t_low_voltage", None)
+        return None
+    t0 = ctx.data.setdefault("t_low_voltage", now)
+    if now - t0 >= f.low_voltage_s:
+        return Transition("FAILSAFE", f"battery {cell:.2f} V/cell", {"action": f.action})
     return None
 
 

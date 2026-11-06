@@ -5,7 +5,8 @@ name: sim terminal strike
 takeoff_alt_m: 15
 cruise_alt_m: 30
 cruise_speed_ms: 8
-camera_pitch_deg: 45          # camera mount, degrees below the nose (measure it on the airframe)
+camera_pitch_deg: 45          # REQUIRED: camera mount, degrees below the nose, 90 = straight down.
+                              # 45 is the simulator's; measure the real one on the airframe.
 waypoints: []                 # optional route before the search area
 search:
   center: [32.781349, -117.068395]   # approximate target location from the organisers

@@ -14,6 +14,7 @@ from .states import all_states
 from .vision import vision_age
 
 REQUESTS = ("start", "abort", "land", "reset")
+STATUS_PERIOD_S = 0.2
 
 
 class Autonomy:
@@ -35,6 +36,12 @@ class Autonomy:
         self.trail: deque = deque(maxlen=900)      # [lat, lon] at 2 Hz, for the map
         self._next_trail = 0.0
         self.extra_status = None                   # optional callable -> dict (the simulator's ground truth)
+        # The operator page reads a snapshot built on the tick thread between ticks, so it never sees
+        # a state halfway through enter() or a deque the tick is appending to.
+        self._snapshot: dict | None = None
+        self._snapshot_error = ""
+        self._next_snapshot = 0.0
+        self._running = False
 
     # ---- logging -----------------------------------------------------------------------------
 
@@ -76,12 +83,22 @@ class Autonomy:
             self._next_telemetry = now + 0.5
             t = self.vehicle.tel
             self.event("telemetry", mode=t.mode, armed=t.armed, lat=t.lat, lon=t.lon, alt=t.alt_rel,
-                       yaw=round(t.yaw, 3), gs=round(t.ground_speed, 2), batt=t.battery_pct, fix=t.gps_fix,
-                       sats=t.sats, agl=t.agl(now))
+                       yaw=round(t.yaw, 3), gs=round(t.ground_speed, 2), batt=t.battery_pct, volt=t.voltage,
+                       fix=t.gps_fix, sats=t.sats, agl=t.agl(now))
+        if now >= self._next_snapshot:
+            self._next_snapshot = now + STATUS_PERIOD_S
+            try:
+                self._snapshot = self._build_status()
+                self._snapshot_error = ""
+            except Exception as e:  # the status page must never take the flight down with it
+                if repr(e) != self._snapshot_error:   # once per distinct error, not 5x a second
+                    self._snapshot_error = repr(e)
+                    self.event("error", error=f"status: {e!r}")
 
     def run(self, stop: threading.Event, until=None):
         """Tick at tick_hz until `stop` is set (or until(self) is true)."""
         self.sm.start()
+        self._running = True
         period = 1.0 / self.tick_hz
         nxt = time.monotonic()
         while not stop.is_set():
@@ -96,10 +113,17 @@ class Autonomy:
             nxt += period
             time.sleep(max(0.0, nxt - time.monotonic()))
             nxt = max(nxt, time.monotonic() - period)
+        self._running = False
 
     # ---- status ------------------------------------------------------------------------------
 
     def status(self) -> dict:
+        """Latest snapshot while the tick loop runs; built on the spot when it doesn't."""
+        if self._running and self._snapshot is not None:
+            return self._snapshot
+        return self._build_status()
+
+    def _build_status(self) -> dict:
         st, t, now = self.sm.state, self.vehicle.tel, time.monotonic()
         return {
             "state": st.name if st else "",
@@ -109,6 +133,7 @@ class Autonomy:
             "mission": self.mission.summary(),
             "target": self.ctx.data.get("target"),
             "result": {k: self.ctx.data[k] for k in ("payload", "strike", "last_error") if k in self.ctx.data},
+            "vision_used": self.vision is not None,
             "vision_age_s": round(vision_age(self.vision, now), 2) if self.vision else None,
             "telemetry": {k: v for k, v in t.as_dict().items() if k not in ("t_heartbeat", "t_position", "t_rangefinder")}
                          | {"link_age_s": round(now - t.t_heartbeat, 1)},
