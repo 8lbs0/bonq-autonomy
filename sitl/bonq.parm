@@ -28,3 +28,7 @@ FLTMODE3 2
 FLTMODE4 2
 FLTMODE5 6
 FLTMODE6 9
+# flat simulated ground at home altitude. Otherwise SITL uses the terrain data Mission Planner
+# sends the FC, and the placeholder field rises ~30 m east of home - a 30 m-above-home course
+# flies into the hillside. (Real-field terrain still needs checking before flight.)
+SIM_TERRAIN 0
