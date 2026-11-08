@@ -45,11 +45,11 @@ SERIAL4_BAUD,57
 # SERIAL5: TF-Luna LiDAR (serial / UART mode, 115200)
 SERIAL5_PROTOCOL,9
 SERIAL5_BAUD,115
-# SERIAL6: ELRS receiver (CRSF). SERIAL7: MSP DisplayPort to the digital VTX (42 = DisplayPort,
-# 16 would be ESC telemetry), OSD_TYPE 5 = MSP DisplayPort
+# SERIAL6: ELRS receiver (CRSF). SERIAL7: AM32 serial ESC telemetry (16) - UART7 is RX-only, on the
+# ESC harness (MicoAir743v2 hwdef default; docs/avionics-trade-study/workstream_reports/fc_esc.md).
+# DisplayPort for a digital VTX is SERIAL2 on the DJI connector (hwdef default 42), not SERIAL7.
 SERIAL6_PROTOCOL,23
-SERIAL7_PROTOCOL,42
-OSD_TYPE,5
+SERIAL7_PROTOCOL,16
 RSSI_TYPE,3
 #
 # --- rangefinder: TF-Luna on a UART is "Benewake-Serial" (20). 27 is the TF03, a different sensor.
