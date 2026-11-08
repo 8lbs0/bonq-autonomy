@@ -315,6 +315,73 @@ def test_operator_page_and_map(flight):
         srv.shutdown()
 
 
+def test_mission_editor_on_the_operator_page(flight, tmp_path):
+    """Edit the route on the page: bad input and failing checks are refused, a good mission is loaded
+    and saved (previous file kept), it is what then flies, and nothing can be saved in flight."""
+    import json
+    import urllib.error
+    import urllib.request
+
+    from bonq_autonomy import mission_edit
+    from bonq_autonomy.control import serve
+
+    m = _mission("waypoints")
+    path = tmp_path / "field.yaml"
+    path.write_text(mission_edit.to_yaml(m))
+    f = flight(m)
+    srv = serve(f.auto, host="127.0.0.1", port=0, token="s3cret", mission_path=str(path))
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def post(route, fields, token="s3cret"):
+        req = urllib.request.Request(base + route, method="POST", data=json.dumps({"fields": fields}).encode(),
+                                     headers={"X-Token": token, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            body = e.read()
+            return e.code, (json.loads(body) if body.startswith(b"{") else body)
+
+    try:
+        fields = json.loads(urllib.request.urlopen(base + "/mission").read())["fields"]
+        assert len(fields["waypoints"].splitlines()) == 2
+        # as the form carries them: 7 decimals (~1 cm)
+        new_wps = [mission_edit.parse_point(mission_edit.format_point(geo.offset(*HOME, n, e)))
+                   for n, e in ((50, -50), (100, 30))]
+        good = {**fields, "waypoints": "\n".join(mission_edit.format_point(p) for p in new_wps)}
+
+        assert post("/mission/check", good, token="wrong")[0] == 403
+        code, res = post("/mission/check", {**fields, "waypoints": "32.78, -117.07\nhere"})
+        assert code == 200 and not res["ok"] and res["errors"]["waypoints"].startswith("line 2:")
+        code, res = post("/mission/check", good)
+        assert code == 200 and res["ok"] and res["preview"]["route"] == [list(p) for p in new_wps]
+
+        before = path.read_text()
+        outside = {**fields, "waypoints": mission_edit.format_point(geo.offset(*HOME, 900, 0))}
+        code, res = post("/mission/save", outside)
+        assert code == 400 and any("outside the fence" in p for p in res["problems"])
+        assert path.read_text() == before and f.auto.mission == m          # nothing changed
+
+        code, res = post("/mission/save", good)
+        assert code == 200 and res["ok"], res
+        assert f.wait(lambda x: x.auto.mission.waypoints == new_wps, 2)
+        assert mission.load(path) == f.auto.mission
+        backups = list((tmp_path / ".mission-backups").iterdir())
+        assert len(backups) == 1 and backups[0].read_text() == before
+
+        f.start()
+        _wait_auto_confirmed(f)                                            # it flies the edited route
+        flown = [(it.x / 1e7, it.y / 1e7) for it in f.sim.mission[1:]          # [0] = home placeholder
+                 if it.command == ml.MAV_CMD_NAV_WAYPOINT]
+        assert [tuple(round(v, 6) for v in p) for p in flown] == [tuple(round(v, 6) for v in p) for p in new_wps]
+
+        code, res = post("/mission/save", {**good, "name": "changed in flight"})
+        assert code == 409 and "only on the ground" in res["message"]
+        assert f.auto.mission.name == m.name and mission.load(path).name == m.name
+    finally:
+        srv.shutdown()
+
+
 def test_fc_reboot_telemetry_recovers(flight):
     """Seen with ArduPilot SITL: after an FC restart heartbeats return but telemetry streams don't
     until they are requested again."""

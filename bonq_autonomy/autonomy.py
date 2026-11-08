@@ -14,6 +14,7 @@ from .states import all_states
 from .vision import vision_age
 
 REQUESTS = ("start", "abort", "land", "reset")
+GROUND_STATES = ("IDLE", "DONE")       # where the mission may be swapped (mission editor)
 STATUS_PERIOD_S = 0.2
 
 
@@ -42,6 +43,7 @@ class Autonomy:
         self._snapshot_error = ""
         self._next_snapshot = 0.0
         self._running = False
+        self._mission_swap = None                  # (mission, done Event, result dict) from the editor
 
     # ---- logging -----------------------------------------------------------------------------
 
@@ -66,8 +68,43 @@ class Autonomy:
         self.event("request", request=name)
         return True
 
+    def replace_mission(self, m, timeout: float = 3.0) -> tuple[bool, str]:
+        """Load an edited mission. Applied on the tick thread between ticks, and only on the ground
+        (IDLE / DONE and disarmed), so no state ever sees the mission change under it."""
+        item = (m, threading.Event(), {})
+        with self._lock:
+            if self._mission_swap is not None:
+                return False, "another mission change is in progress"
+            self._mission_swap = item
+        if not self._running:
+            self._apply_mission_swap()
+        if not item[1].wait(timeout):
+            with self._lock:
+                if self._mission_swap is item:     # never picked up: withdraw it
+                    self._mission_swap = None
+                    return False, "the mission software did not respond"
+            item[1].wait(1.0)                      # picked up just now: let it finish
+        return item[2].get("ok", False), item[2].get("msg", "the mission software did not respond")
+
+    def _apply_mission_swap(self):
+        with self._lock:
+            item, self._mission_swap = self._mission_swap, None
+        if item is None:
+            return
+        m, done, result = item
+        if self.sm.name not in GROUND_STATES or self.vehicle.tel.armed:
+            result.update(ok=False, msg=f"only on the ground (IDLE or DONE, disarmed); now {self.sm.name or '?'}")
+        else:
+            self.mission = self.ctx.mission = m
+            self._next_snapshot = 0.0              # rebuild the status snapshot at the end of this tick
+            self.event("mission_loaded", name=m.name, mission_kind=m.kind, route_points=len(m.route()))
+            result.update(ok=True, msg="loaded")
+        done.set()
+
     def step(self):
-        """One tick: hand over at most one operator request, run guards + state, log telemetry."""
+        """One tick: apply an edited mission (on the ground), hand over at most one operator request,
+        run guards + state, log telemetry."""
+        self._apply_mission_swap()
         with self._lock:
             self.ctx.request = self._pending.popleft() if self._pending else None
         self.sm.tick()
