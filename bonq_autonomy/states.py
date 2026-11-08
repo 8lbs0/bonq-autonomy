@@ -631,10 +631,16 @@ class Failsafe(State):
     picks something else - before or after that ACK (e.g. the pilot flips the switch while the link
     is down, or the FC's own battery failsafe chooses LAND) - the override guard hands over to
     PILOT_OVERRIDE, so a retry never overwrites the pilot.
+
+    One short attempt per tick, not set_mode's usual 3 x 1.5 s: during a link outage that call would
+    hold the tick loop for 4.5 s at a time, the override guard could not run, and when the link came
+    back the pending retry usually landed RTL on top of the pilot's switch before the guard saw it
+    (leaving PILOT_OVERRIDE's give-back as the only remedy). Now the guard runs between attempts.
     If the FC explicitly refuses RTL (no home, no position), LAND is tried instead - an unanswered
     command (link down) is just retried."""
     name, airborne = "FAILSAFE", False
     MAX_REFUSALS = 2
+    ATTEMPT_S = 1.0         # wait this long for each attempt's ACK (the Pi-FC UART answers in ms)
 
     def enter(self, ctx, action=None, **_):
         self.action = action or ctx.mission.failsafe.action
@@ -648,7 +654,7 @@ class Failsafe(State):
         if not v.tel.armed:
             return Transition("DONE", f"failsafe {self.action}: on the ground")
         if not self.accepted and self.retry.due(ctx.now()):
-            self.accepted = v.set_mode(self.action)
+            self.accepted = v.set_mode(self.action, timeout=self.ATTEMPT_S, retries=0)
             if not self.accepted and v.last_mode_denied:
                 self.refusals += 1
                 if self.refusals >= self.MAX_REFUSALS and self.action != "LAND":

@@ -224,8 +224,6 @@ def test_fc_link_loss_then_recovery(flight):
     assert f.wait(lambda x: x.sim.truth()["mode"] == "RTL", 10)   # sent once the link is back
 
 
-@pytest.mark.xfail(strict=False, reason="OPEN: ~1 in 20 runs ends in RTL or no hand-over; timing race at 6x "
-                   "sim speed not yet separated from a code bug - see README 'Work in progress'")
 def test_pilot_switch_during_unacknowledged_failsafe_wins(flight):
     """Link down -> FAILSAFE keeps re-sending RTL. The pilot flips to ALT_HOLD meanwhile: once the link
     is back autonomy must hand over, not land an RTL on top of the pilot's switch."""

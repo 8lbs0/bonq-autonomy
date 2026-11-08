@@ -356,7 +356,8 @@ class MavVehicle(Vehicle):
         """True only if the FC acknowledged the command as accepted."""
         return self.command_result(cmd, *params, timeout=timeout, retries=retries) in ACK_OK
 
-    def set_mode(self, mode: str) -> bool:
+    def set_mode(self, mode: str, timeout: float = 1.5, retries: int = 2) -> bool:
+        """Blocks until the FC answers or (retries + 1) x timeout have passed."""
         number = mavutil.mode_mapping_byname(self.mav_type).get(mode)
         if number is None:
             raise ValueError(f"unknown flight mode {mode!r}")
@@ -364,7 +365,8 @@ class MavVehicle(Vehicle):
         # Until a heartbeat confirms the new mode, the FC may still show the one it is leaving.
         self._expected_modes = {m for m in (prev, self.tel.mode, mode) if m}
         self.commanded_mode, self.t_mode_commanded = mode, time.monotonic()
-        result = self.command_result(ml.MAV_CMD_DO_SET_MODE, ml.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, number)
+        result = self.command_result(ml.MAV_CMD_DO_SET_MODE, ml.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, number,
+                                     timeout=timeout, retries=retries)
         ok = result in ACK_OK
         if ok:
             # The grace window for the heartbeat to show the new mode starts at the ACK: over a link
