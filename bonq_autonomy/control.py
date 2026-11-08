@@ -1,7 +1,8 @@
 """Operator interface over HTTP (the "arm signal from the operator's computer" in the PAR).
 
     GET  /              operator page: live map + state + Start / Abort (RTL) / Land / Reset
-    GET  /status        JSON snapshot (what the page draws)
+    GET  /status        JSON snapshot (what the page draws); token_ok says whether the X-Token sent
+                        with it would be accepted, so a page opened without the token says so at once
     POST /cmd/<name>    start | abort | land | reset      (header X-Token when a token is set)
     POST /sim/<fault>   simulator only: inject a fault (GPS glitch, low battery, link drop, ...)
 
@@ -49,6 +50,8 @@ table{width:100%;border-collapse:collapse}td{padding:3px 0;border-bottom:1px sol
 #hist div{padding:3px 0;border-bottom:1px solid #1f232c;font-size:12px}#hist b{color:var(--txt)}#hist span{color:var(--dim)}
 #sim{display:none}#sim .btns button{font-size:13px;padding:8px;background:#2b3140;color:var(--txt);font-weight:500}
 #msg{color:var(--dim);font-size:12px;min-height:16px}
+#lock{display:none;background:var(--bad);color:#fff;font-weight:600;padding:10px;border-radius:6px;margin-bottom:10px}
+.btns.locked button{opacity:.35}
 @media (max-width:900px){#app{grid-template-columns:1fr;grid-template-rows:55vh auto;height:auto}#side{border-left:0;border-top:1px solid var(--line)}}
 </style></head><body><div id="app">
 <div id="mapwrap"><canvas id="map"></canvas>
@@ -62,8 +65,11 @@ table{width:100%;border-collapse:collapse}td{padding:3px 0;border-bottom:1px sol
   <div id="lg-sim" style="display:none"><i style="background:#ff2d55"></i>sim: true target / decoys</div>
  </div></div>
 <div id="side">
+ <div id="lock">CONTROLS LOCKED: this page was opened without the current token, so Start, Abort and
+  Land will be refused. Reopen it as http://&lt;pi&gt;:8081/?token=... (the token is in
+  /etc/default/bonq-autonomy, or printed by a manual <code>bonq-auto run</code>).</div>
  <div id="banner"><span id="state">connecting...</span><span id="since"></span><div id="reason"></div></div>
- <div class="btns"><button id="start">Start mission</button><button id="abort">Abort (RTL)</button>
+ <div class="btns" id="cmds"><button id="start">Start mission</button><button id="abort">Abort (RTL)</button>
   <button id="land">Land now</button><button id="reset">Reset</button></div>
  <div id="msg"></div>
  <h3>Aircraft</h3><table id="tel"></table>
@@ -237,7 +243,9 @@ window.addEventListener('resize', draw);
 
 async function poll() {
   try {
-    S = await (await fetch('/status')).json();
+    S = await (await fetch('/status', {headers: {'X-Token': tok}})).json();
+    $('lock').style.display = S.token_ok === false ? 'block' : 'none';
+    $('cmds').classList.toggle('locked', S.token_ok === false);
     const G = S.geometry;
     if (!origin) origin = G.home || (G.fence && G.fence[0]) || (S.map.aircraft && [S.map.aircraft.lat, S.map.aircraft.lon]);
     panel(); draw();
@@ -287,11 +295,18 @@ def serve(autonomy, host: str = "0.0.0.0", port: int = 8081, token: str | None =
                 self._send(HTTPStatus.OK, PAGE.encode(), "text/html; charset=utf-8")
             elif path == "/status":
                 st = dict(autonomy.status())
+                st["token_ok"] = self._token_ok()
                 if st.get("sim") is not None:
                     st["sim"] = {**st["sim"], "actions": [[k, v[0]] for k, v in actions.items()]}
                 self._send(HTTPStatus.OK, to_json(st), "application/json")
             else:
                 self._send(HTTPStatus.NOT_FOUND, b"not found")
+
+        def _token_ok(self) -> bool:
+            if not token:
+                return True
+            sent = self.headers.get("X-Token", "").encode("utf-8", "surrogateescape")
+            return hmac.compare_digest(sent, token.encode("utf-8"))
 
         def _cross_site(self) -> bool:
             origin = self.headers.get("Origin")
@@ -301,7 +316,7 @@ def serve(autonomy, host: str = "0.0.0.0", port: int = 8081, token: str | None =
             path = self.path.split("?")[0]
             if self._cross_site():
                 return self._send(HTTPStatus.FORBIDDEN, b"cross-site request refused")
-            if token and not hmac.compare_digest(self.headers.get("X-Token", ""), token):
+            if not self._token_ok():
                 return self._send(HTTPStatus.FORBIDDEN, b"bad token (open the page with ?token=...)")
             if path.startswith("/cmd/"):
                 ok = autonomy.request(path[len("/cmd/"):])

@@ -39,7 +39,7 @@ def _mission(kind="payload", **over):
 
 
 class Flight:
-    def __init__(self, m, target=TARGET, decoys=(), seed=0):
+    def __init__(self, m, target=TARGET, decoys=(), seed=0, run_marker=None):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
@@ -47,7 +47,7 @@ class Flight:
         self.v = MavVehicle(f"tcp:127.0.0.1:{port}")
         assert self.v.wait_connected(10)
         self.vision = SimVision(self.sim, target, cam_pitch_deg=m.camera_pitch_deg, decoys=list(decoys), seed=seed)
-        self.auto = Autonomy(self.v, self.vision, m)
+        self.auto = Autonomy(self.v, self.vision, m, run_marker=run_marker)
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.auto.run, args=(self.stop,), daemon=True)
         self.thread.start()
@@ -182,7 +182,7 @@ def test_pilot_switch_overwritten_by_our_command_is_given_back(flight):
     """The pilot flips the switch and one of our mode commands lands right after it, so no heartbeat
     ever shows the pilot's mode. The switch itself moved: autonomy yields and restores the mode."""
     f = flight(_mission("waypoints"))
-    assert f.wait(lambda x: x.v.fltmode_ch == 5, 5)
+    assert f.wait(lambda x: x.v.fltmode_ch == 6, 5)
     f.start()
     _wait_auto_confirmed(f)
     f.sim.pilot_set_mode("ALT_HOLD")
@@ -216,11 +216,30 @@ def test_low_battery_returns_home(flight):
 def test_fc_link_loss_then_recovery(flight):
     f = flight(_mission("waypoints"))
     f.start()
-    f.wait_state("NAV_WAYPOINTS", 30)
+    _wait_auto_confirmed(f)          # not mid-way through NAV_WAYPOINTS' own AUTO command
     f.sim.drop_link(5.0)
     f.wait_state("FAILSAFE", 8)
-    assert "link" in f.auto.sm.reason
+    # heartbeat and position stop together: whichever check times out first names it
+    assert f.auto.sm.reason in ("lost the FC link", "FC position telemetry stopped")
     assert f.wait(lambda x: x.sim.truth()["mode"] == "RTL", 10)   # sent once the link is back
+
+
+@pytest.mark.xfail(strict=False, reason="OPEN: ~1 in 20 runs ends in RTL or no hand-over; timing race at 6x "
+                   "sim speed not yet separated from a code bug - see README 'Work in progress'")
+def test_pilot_switch_during_unacknowledged_failsafe_wins(flight):
+    """Link down -> FAILSAFE keeps re-sending RTL. The pilot flips to ALT_HOLD meanwhile: once the link
+    is back autonomy must hand over, not land an RTL on top of the pilot's switch."""
+    f = flight(_mission("waypoints"))
+    f.start()
+    _wait_auto_confirmed(f)
+    f.sim.drop_link(5.0)
+    f.wait_state("FAILSAFE", 8)
+    assert not f.auto.sm.state.accepted
+    f.sim.pilot_set_mode("ALT_HOLD")
+    f.wait_state("PILOT_OVERRIDE", 10)
+    assert "during failsafe" in f.auto.sm.reason
+    time.sleep(2.0)
+    assert f.sim.truth()["mode"] == "ALT_HOLD"
 
 
 def test_vision_loss_comes_home(flight):
@@ -278,7 +297,12 @@ def test_operator_page_and_map(flight):
     try:
         assert b"BONQ autonomy" in urllib.request.urlopen(base + "/").read()
         st = strict(urllib.request.urlopen(base + "/status").read())     # before any vision frame
-        assert st["vision_used"] and st["vision_age_s"] is None or st["vision_age_s"] >= 0
+        assert st["vision_used"] and (st["vision_age_s"] is None or st["vision_age_s"] >= 0)
+        assert st["token_ok"] is False                                       # the page shows "controls locked"
+        req = urllib.request.Request(base + "/status", headers={"X-Token": "s3cret"})
+        assert strict(urllib.request.urlopen(req).read())["token_ok"] is True
+        req = urllib.request.Request(base + "/status", headers={"X-Token": "s3cr\u00e9t"})
+        assert strict(urllib.request.urlopen(req).read())["token_ok"] is False   # non-ASCII: no crash
         assert post("/cmd/start") == 403                                     # no token
         assert post("/cmd/start", **{"X-Token": "s3cret", "Origin": "http://evil.example"}) == 403
         assert post("/sim/probe", **{"X-Token": "s3cret"}) == b"injected" and hits == [1]
@@ -343,22 +367,30 @@ def test_takeoff_refused_on_the_ground_disarms(flight):
     assert f.wait(lambda x: not x.sim.truth()["armed"], 5)
 
 
-@pytest.mark.parametrize("pilot_mode, expect", [(None, "FAILSAFE"), ("ALT_HOLD", "PILOT_OVERRIDE")])
-def test_autonomy_restarted_in_flight(flight, pilot_mode, expect):
+@pytest.mark.parametrize("ours, pilot_mode, expect", [(True, None, "FAILSAFE"),
+                                                     (True, "ALT_HOLD", "PILOT_OVERRIDE"),
+                                                     (False, None, "PILOT_OVERRIDE")])
+def test_autonomy_restarted_in_flight(flight, tmp_path, ours, pilot_mode, expect):
     """The autonomy process dies mid-flight and systemd restarts it: the new instance must not sit
-    in IDLE while the aircraft holds a GUIDED / AUTO target with nobody steering it."""
+    in IDLE while the aircraft holds a GUIDED / AUTO target with nobody steering it. But only a flight
+    the run marker says autonomy started is taken back - an aircraft a ground station is flying in
+    AUTO (no marker) is watched and left alone."""
     m = _mission("waypoints")
-    f = flight(m)
+    marker = tmp_path / "autonomy_flying"
+    f = flight(m, run_marker=marker)
     f.start()
     _wait_auto_confirmed(f)
+    assert marker.exists()
     f.stop.set()                                   # "crash": the old tick loop stops dead
     f.thread.join(timeout=2)
+    if not ours:
+        marker.unlink()                            # as if a GCS had put it in AUTO, not autonomy
     if pilot_mode:
         f.sim.pilot_set_mode(pilot_mode)
         # a new process starts from a fresh heartbeat (it waits for one before anything else)
         assert f.wait(lambda x: x.v.tel.mode == pilot_mode, 3)
     f.v.commanded_mode, f.v._expected_modes = None, set()     # a new process knows nothing
-    f.auto = Autonomy(f.v, f.vision, m)
+    f.auto = Autonomy(f.v, f.vision, m, run_marker=marker)
     f.stop = threading.Event()
     f.thread = threading.Thread(target=f.auto.run, args=(f.stop,), daemon=True)
     f.thread.start()
@@ -367,9 +399,11 @@ def test_autonomy_restarted_in_flight(flight, pilot_mode, expect):
         assert f.wait(lambda x: x.sim.truth()["mode"] == "RTL", 5)
         f.wait_state("DONE", 90)
         assert _on_ground_at(f, *HOME, tol=2.0)
+        assert f.wait(lambda x: not marker.exists(), 2)     # landed and disarmed: no longer "ours"
     else:
+        kept = pilot_mode or "AUTO"
         time.sleep(1.0)
-        assert f.sim.truth()["mode"] == pilot_mode          # the pilot keeps it
+        assert f.sim.truth()["mode"] == kept                # the pilot / GCS keeps it
         f.auto.request("land")                              # the operator can still act
         f.wait_state("LAND", 5)
 

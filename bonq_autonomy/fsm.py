@@ -14,6 +14,7 @@ from __future__ import annotations
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 
@@ -22,6 +23,42 @@ class Transition:
     to: str
     reason: str = ""
     args: dict = field(default_factory=dict)
+
+
+class RunMarker:
+    """"Autonomy started the flight that may be in the air now." Set when a mission leaves IDLE, cleared
+    once the aircraft is back on the ground and disarmed. With a path it lives in a file, so an
+    instance restarted mid-flight (crash, systemd) knows the aircraft is its own and takes it back
+    to a failsafe - while a flight somebody else is running from a ground station (a Mission
+    Planner AUTO mission, "Fly To Here" in GUIDED) is left alone. Without a path: this process only.
+    Only this process writes it, so the file is read once, at start."""
+
+    def __init__(self, path: str | Path | None = None, log: Callable[..., None] = lambda *a, **k: None):
+        self.path = Path(path) if path else None
+        self.log = log
+        self._on = bool(self.path and self.path.exists())
+
+    def __bool__(self) -> bool:
+        return self._on
+
+    def set(self):
+        self._on = True
+        if self.path:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self.path.write_text(f"{time.time():.0f}\n")
+            except OSError as e:   # never stop a mission over this; a restart just won't take over
+                self.log("error", error=f"run marker {self.path}: {e!r}")
+
+    def clear(self):
+        if not self._on:
+            return
+        self._on = False
+        if self.path:
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError as e:
+                self.log("error", error=f"run marker {self.path}: {e!r}")
 
 
 @dataclass
@@ -36,6 +73,7 @@ class Context:
     log: Callable[..., None] = lambda *a, **k: None
     data: dict = field(default_factory=dict)
     request: str | None = None
+    marker: RunMarker = field(default_factory=RunMarker)
 
     def now(self) -> float:
         return self.clock()

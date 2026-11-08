@@ -33,6 +33,16 @@ def test_payload_release_matches_the_default_method():
         assert p["GRIP_ENABLE"] == 1 and p["GRIP_TYPE"] == 1 and p["SERVO9_FUNCTION"] == 28
 
 
+def test_gripper_pwms_match_the_release_hardware():
+    """ArduPilot's GRIP_GRAB / GRIP_RELEASE defaults (1900 / 1100) are the reverse of this release
+    (closed 1100, open 1900 - the servo method's hold_pwm / release_pwm). Left unset, preflight's GRAB
+    would open it on the ground and the drop would close it."""
+    pay = mission.Payload()
+    for p in (FC, SITL):
+        assert p["GRIP_GRAB"] == pay.hold_pwm == p["GRIP_NEUTRAL"]
+        assert p["GRIP_RELEASE"] == pay.release_pwm
+
+
 def test_simulator_mirrors_the_fc():
     s = sim.SimVehicle((32.78, -117.07), "tcpin:127.0.0.1:0")
     try:
@@ -55,6 +65,10 @@ def test_companion_link_matches_the_cli_defaults():
     assert FC["SERIAL1_PROTOCOL"] == 2 and FC["SERIAL1_BAUD"] == 921 and FC["BRD_SER1_RTSCTS"] == 0
 
 
+def test_osd_port_is_displayport():
+    assert FC["SERIAL7_PROTOCOL"] == 42 and FC["OSD_TYPE"] == 5    # 16 would be ESC telemetry
+
+
 def test_rangefinder_is_a_serial_benewake_pointing_down():
     assert FC["RNGFND1_TYPE"] == 20 and FC["RNGFND1_ORIENT"] == 25 == SITL["RNGFND1_ORIENT"]
     assert FC["RNGFND1_MAX"] == SITL["RNGFND1_MAX"] == 8
@@ -64,6 +78,8 @@ def test_rangefinder_is_a_serial_benewake_pointing_down():
 def test_rc_setup():
     assert int(FC["RC_OPTIONS"]) & (1 << 13)  # ELRS at 420 kbaud
     assert 31 in [FC.get(f"RC{n}_OPTION") for n in range(1, 17)]    # motor emergency stop
+    # ELRS sends channel 5 (AUX1) as 2-position only: a 3-position mode switch there never reaches the middle
+    assert FC["FLTMODE_CH"] >= 6 and FC.get(f"RC{int(FC['FLTMODE_CH'])}_OPTION", 0) == 0
     for name in ("FLTMODE_CH", *(f"FLTMODE{i}" for i in range(1, 7))):
         assert FC[name] == SITL[name], name
     assert FC["FS_THR_ENABLE"] >= 1 and FC["FS_GCS_ENABLE"] >= 1

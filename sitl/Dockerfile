@@ -2,6 +2,9 @@
 #   docker build -t bonq-sitl sitl
 #   docker run --rm -it -p 5760:5760 -p 5762:5762 -p 5763:5763 bonq-sitl
 # Then: bonq-auto run missions/sim_waypoints.yaml --connect tcp:127.0.0.1:5760
+# or the scripted scenarios: python sitl/scenarios.py (starts its own containers).
+# bonq_frame.json: SITL's quad model is a 3S one; with bonq.parm's 6S battery it had twice the thrust
+# (10 m/s climbs, 15 m takeoff overshooting to 44 m). The model is rescaled to 6S.
 # SERIAL0 = TCP 5760 (autonomy), SERIAL1 = TCP 5762 (Mission Planner, optional), SERIAL2 = 5763.
 FROM ubuntu:24.04
 ARG COPTER_URL=https://firmware.ardupilot.org/Copter/stable/SITL_x86_64_linux_gnu/arducopter
@@ -12,8 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /sitl
 RUN curl -fsSL -o arducopter "$COPTER_URL" && chmod +x arducopter \
     && curl -fsSL -o copter.parm "$PARM_URL"
-COPY bonq.parm .
+COPY bonq.parm bonq_frame.json ./
 # home = the placeholder field in missions/sim_*.yaml (lat,lon,alt AMSL,heading)
 ENV HOME_LOC=32.78,-117.07,100,0 SPEEDUP=1
 EXPOSE 5760 5762 5763
-CMD exec ./arducopter --model + --speedup "$SPEEDUP" --defaults copter.parm,bonq.parm -I0 --home "$HOME_LOC"
+CMD exec ./arducopter --model "+:bonq_frame.json" --speedup "$SPEEDUP" --defaults copter.parm,bonq.parm -I0 --home "$HOME_LOC"

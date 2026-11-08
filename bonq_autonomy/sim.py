@@ -49,6 +49,10 @@ class SimVehicle:
     def __init__(self, home: tuple[float, float], connect: str = "tcpin:127.0.0.1:5760", speedup: float = 1.0,
                  rate_hz: float = 50.0, speed_ms: float = 8.0, battery_drain_pct_min: float = 3.0, seed: int = 0):
         self.conn = mavutil.mavlink_connection(connect, source_system=1, source_component=1)
+        # drop_link() must silence everything, not only the periodic streams: one-shot messages
+        # (MISSION_ITEM_REACHED, STATUSTEXT) used to leak through a "dead" link.
+        raw_write = self.conn.write
+        self.conn.write = lambda buf: None if time.monotonic() < self.link_down_until else raw_write(buf)
         self.speedup, self.rate_hz = speedup, rate_hz
         self.home = home
         self.lat, self.lon, self.alt = home[0], home[1], 0.0
@@ -68,7 +72,7 @@ class SimVehicle:
         self.params = {"FENCE_ENABLE": 0.0, "FENCE_TYPE": 7.0, "FENCE_ALT_MAX": 100.0, "FENCE_ACTION": 1.0,
                        "RTL_ALT": 1500.0, "WPNAV_SPEED": speed_ms * 100,
                        "GRIP_ENABLE": 1.0, "SERVO9_FUNCTION": 28.0,      # payload release = gripper, as on the FC
-                       "FLTMODE_CH": 5.0,
+                       "FLTMODE_CH": 6.0,
                        **{f"FLTMODE{i + 1}": float(MODES[m]) for i, m in enumerate(FLTMODES)}}
         self.servo: dict[int, int] = {}
         self.servo_log: list[tuple[float, int, int, float, float]] = []  # (t, ch, pwm, lat, lon)

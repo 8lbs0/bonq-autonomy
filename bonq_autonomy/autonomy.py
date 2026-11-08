@@ -9,7 +9,7 @@ from collections import deque
 from pathlib import Path
 
 from . import guards, mapview
-from .fsm import Context, StateMachine, Transition
+from .fsm import Context, RunMarker, StateMachine, Transition
 from .states import all_states
 from .vision import vision_age
 
@@ -19,7 +19,7 @@ STATUS_PERIOD_S = 0.2
 
 class Autonomy:
     def __init__(self, vehicle, vision, mission, log_path: str | Path | None = None, tick_hz: float = 10.0,
-                 echo=None):
+                 echo=None, run_marker: str | Path | None = None):
         self.vehicle, self.vision, self.mission = vehicle, vision, mission
         self.tick_hz = tick_hz
         self.echo = echo
@@ -30,7 +30,7 @@ class Autonomy:
             self._log = open(log_path, "a", buffering=1)
         self._lock = threading.Lock()
         self._pending: deque = deque()
-        self.ctx = Context(vehicle, vision, mission, log=self.event)
+        self.ctx = Context(vehicle, vision, mission, log=self.event, marker=RunMarker(run_marker, log=self.event))
         self.sm = StateMachine(all_states(), "IDLE", self.ctx, guards.ALL, on_transition=self._on_transition)
         self._next_telemetry = 0.0
         self.trail: deque = deque(maxlen=900)      # [lat, lon] at 2 Hz, for the map

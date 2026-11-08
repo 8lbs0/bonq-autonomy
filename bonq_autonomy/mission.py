@@ -23,6 +23,10 @@ from . import geo
 
 KINDS = ("waypoints", "payload", "strike")
 RELEASE_METHODS = ("gripper", "servo")
+SERVO_ONLY_KEYS = ("servo", "release_pwm", "hold_pwm")
+# Below this the approach stand-off (approach_alt / tan(pitch)) gets long - 2.7x the altitude at 20 deg,
+# 11x at 5 deg - and at 0 (a forward camera) there is no ground point to aim at at all.
+MIN_CAMERA_PITCH_DEG = 20.0
 LatLon = tuple[float, float]
 
 
@@ -182,6 +186,10 @@ class Mission:
                          "(degrees below the nose, 90 = straight down)")
         elif not 0 <= self.camera_pitch_deg <= 90:
             p.append("camera_pitch_deg must be 0 (forward) .. 90 (straight down)")
+        elif self.needs_target and self.camera_pitch_deg < MIN_CAMERA_PITCH_DEG:
+            p.append(f"camera_pitch_deg = {self.camera_pitch_deg} is too shallow to approach a target "
+                     f"(at least {MIN_CAMERA_PITCH_DEG:.0f} deg below the nose; the stand-off is "
+                     "approach_alt_m / tan(pitch))")
         if self.payload.method not in RELEASE_METHODS:
             p.append(f"payload.method must be one of {RELEASE_METHODS}, got {self.payload.method!r}")
         positive = {"cruise_speed_ms": self.cruise_speed_ms, "search.spin_rate_dps": self.search.spin_rate_dps,
@@ -290,7 +298,18 @@ def _build(cls, data: dict, where: str):
 
 
 def from_dict(data: dict) -> Mission:
-    return _build(Mission, data or {}, "")
+    m = _build(Mission, data or {}, "")
+    # Missions from the old template set servo / release_pwm / hold_pwm with no method: they were
+    # DO_SET_SERVO missions. Silently flying them as gripper missions would move a different output
+    # (or be refused by an FC without a gripper), so say so instead.
+    payload = (data or {}).get("payload") or {}
+    stale = [k for k in SERVO_ONLY_KEYS if k in payload]
+    if stale and m.payload.method != "servo":
+        how = f"payload.method is {m.payload.method!r}" if "method" in payload else "payload.method is not set (default: gripper)"
+        raise ValueError(f"payload.{', payload.'.join(stale)} only apply to method: servo, but {how}. "
+                         "For the FC gripper (params/bonq_fc.param) remove them; to keep DO_SET_SERVO "
+                         "add method: servo")
+    return m
 
 
 def load(path: str | Path) -> Mission:

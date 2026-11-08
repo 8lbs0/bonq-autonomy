@@ -4,6 +4,9 @@
 GRIP_ENABLE 1
 GRIP_TYPE 1
 SERVO9_FUNCTION 28
+GRIP_GRAB 1100
+GRIP_RELEASE 1900
+GRIP_NEUTRAL 1100
 # simulated downward rangefinder (stands in for the TF-Luna)
 RNGFND1_TYPE 100
 RNGFND1_ORIENT 25
@@ -21,10 +24,14 @@ BATT_CRT_MAH 525
 BATT_FS_LOW_ACT 2
 BATT_FS_CRT_ACT 1
 # flight-mode switch, as on the FC
-FLTMODE_CH 5
+FLTMODE_CH 6
 FLTMODE1 5
 FLTMODE2 5
 FLTMODE3 2
 FLTMODE4 2
 FLTMODE5 6
 FLTMODE6 9
+# flat simulated ground at home altitude. Otherwise SITL uses the terrain data Mission Planner
+# sends the FC, and the placeholder field rises ~30 m east of home - a 30 m-above-home course
+# flies into the hillside. (Real-field terrain still needs checking before flight.)
+SIM_TERRAIN 0

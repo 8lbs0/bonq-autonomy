@@ -62,16 +62,25 @@ def override(ctx: Context, st: State) -> Transition | None:
     Mode events latched by the vehicle (a heartbeat showing a mode we did not command, the pilot's
     flight-mode switch moving) fire at once, even inside the grace window after one of our own mode
     commands - that is exactly when a pilot's switch flip can get overwritten. They are consumed on
-    every tick, so a switch moved on the ground doesn't fire later in flight."""
+    every tick, so a switch moved on the ground doesn't fire later in flight.
+
+    FAILSAFE is not `airborne` (the flight guards are done with it) but it keeps sending its RTL /
+    LAND until the FC acknowledges one - so a mode change by the pilot or the FC in that window
+    hands over too, and a retry that landed on top of the pilot's switch is given back."""
     v, t, now = ctx.vehicle, ctx.vehicle.tel, ctx.now()
     events = v.take_mode_events()
-    if not st.airborne:
+    if not st.airborne and st.name != "FAILSAFE":
         return None
     if events:
         src, mode = events[-1]
         who = "pilot moved the flight-mode switch" if src == "switch" else "FC changed mode"
-        return Transition("PILOT_OVERRIDE", f"{who} ({mode or '?'}) outside autonomy",
-                          {"mode": mode, "restore": True})
+        where = "during failsafe" if st.name == "FAILSAFE" else "outside autonomy"
+        # FAILSAFE's un-ACKed RTL / LAND may still reach the FC after the switch flip: that's ours too.
+        ours = st.action if st.name == "FAILSAFE" else v.commanded_mode
+        return Transition("PILOT_OVERRIDE", f"{who} ({mode or '?'}) {where}",
+                          {"mode": mode, "restore": True, "ours": ours})
+    if not st.airborne:
+        return None
     if not t.armed and st.name not in EXPECT_DISARM and now - st.t_enter > MODE_GRACE_S:
         return Transition("DONE", "disarmed in flight (kill switch, crash or FC)")
     if (v.commanded_mode and t.mode and t.mode != v.commanded_mode
