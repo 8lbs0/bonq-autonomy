@@ -173,7 +173,7 @@ class Vehicle:
         """The mode the transmitter's flight-mode switch selects now, if known."""
         return None
 
-    def set_mode(self, mode: str) -> bool: raise NotImplementedError
+    def set_mode(self, mode: str, timeout: float = 1.5, retries: int = 2) -> bool: raise NotImplementedError
     def arm(self) -> bool: raise NotImplementedError
     def disarm(self) -> bool: raise NotImplementedError
     def takeoff(self, alt_m: float) -> bool: raise NotImplementedError
