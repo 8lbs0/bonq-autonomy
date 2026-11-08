@@ -47,7 +47,8 @@ replace every coordinate and set the measured `camera_pitch_deg`.
 
 ## Work in progress (as of 2026-11-06)
 
-Validated in the built-in simulator only (`python -m pytest`, 105 tests). Not yet done:
+Validated in the built-in simulator (`python -m pytest`, 105 tests) and in ArduPilot SITL (below);
+not yet on hardware. Not yet done:
 
 - **Battery params are placeholders.** `params/bonq_fc.param` is set for a 6S 3500 mAh LiPo; the
   PACK-DEPENDENT values (top of the file) and `failsafe.cells` / `min_cell_v` /
