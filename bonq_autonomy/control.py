@@ -7,6 +7,8 @@
     POST /sim/<fault>   simulator only: inject a fault (GPS glitch, low battery, link drop, ...)
     GET  /mission       the mission editor's fields (coordinates as text) and where it saves
     POST /mission/check {"fields": {...}} -> parse errors, mission problems, preview geometry
+    GET  /basemap       the aerial image covering the mission (?lat=&lon= for another spot), or null
+    GET  /basemap/<name>.jpg  that image (from `bonq-auto basemap`, in the --maps folder)
     POST /mission/save  same, then load it (only in IDLE / DONE, disarmed) and write the mission file,
                         keeping the previous one in .mission-backups/ (simulator: load only)
 
@@ -26,11 +28,12 @@ import json
 import math
 import threading
 from datetime import datetime
-from urllib.parse import urlsplit
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import mission_edit
+from . import basemap, mission_edit
 
 MAX_BODY = 64 * 1024
 
@@ -44,6 +47,7 @@ PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>BONQ autonomy
 #mapbar{position:absolute;top:10px;left:10px;display:flex;gap:6px}
 #mapbar button{background:#232834;color:var(--txt);border:1px solid var(--line);border-radius:5px;padding:5px 10px;cursor:pointer}
 #mapbar button.on{border-color:var(--info);color:var(--info)}
+#editor .target{border-color:var(--draft)}
 #legend{position:absolute;bottom:10px;right:10px;background:rgba(15,17,21,.85);border:1px solid var(--line);border-radius:6px;padding:6px 10px;font-size:12px;line-height:1.6}
 #legend i{display:inline-block;width:10px;height:10px;margin-right:6px;border-radius:2px;vertical-align:-1px}
 #side{background:var(--panel);border-left:1px solid var(--line);overflow:auto;padding:14px}
@@ -78,7 +82,7 @@ table{width:100%;border-collapse:collapse}td{padding:3px 0;border-bottom:1px sol
 @media (max-width:900px){#app{grid-template-columns:1fr;grid-template-rows:55vh auto;height:auto}#side{border-left:0;border-top:1px solid var(--line)}}
 </style></head><body><div id="app">
 <div id="mapwrap"><canvas id="map"></canvas>
- <div id="mapbar"><button id="fit">Fit</button><button id="follow">Follow</button></div>
+ <div id="mapbar"><button id="fit">Fit</button><button id="follow">Follow</button><button id="imgbtn" hidden>Imagery: dim</button></div>
  <div id="legend">
   <div><i style="background:#ff5d5d55;border:1px dashed #ff5d5d"></i>geofence</div>
   <div><i style="background:#5aa9ff"></i>route / aircraft</div>
@@ -104,6 +108,7 @@ table{width:100%;border-collapse:collapse}td{padding:3px 0;border-bottom:1px sol
   <label for="ed-name">Name</label><input id="ed-name" autocomplete="off">
   <label for="ed-fence">Geofence corners, one per line</label>
   <textarea id="ed-fence" rows="5" spellcheck="false"></textarea><div class="err" id="er-fence"></div>
+  <div class="ed-hint" id="ed-clickhint"></div>
   <div class="ed-hint">Accepts 32.781349, -117.068395 &middot; 32&deg;46'52.9"N 117&deg;04'06.2"W &middot; N32 46.881 W117 04.104</div>
   <div class="row">
    <div><label for="ed-fence_max_alt_m">Fence ceiling (m)</label><input id="ed-fence_max_alt_m" inputmode="decimal"></div>
@@ -141,6 +146,7 @@ const cv = $('map'), g = cv.getContext('2d');
 const q = new URLSearchParams(location.search);
 let S = null, origin = null, view = {cx: 0, cy: 0, k: 2}, fitted = false, follow = q.get('follow') === '1';
 let editing = false, draft = null, edTimer = null, edSeq = 0, edOK = false;
+let base = null, baseImg = null, baseMode = 1, baseQ = null, edTarget = 'fence', down = null;   // baseMode: 0 off, 1 dim, 2 bright
 const fixedScale = parseFloat(q.get('scale')) || 0;   // ?scale=8 -> 8 px per metre (with ?follow=1: zoomed chase view)
 const R = 6371000, rad = Math.PI / 180;
 
@@ -188,6 +194,10 @@ function draw() {
   const M = S.map, G = S.geometry, ac = M.aircraft;
   if (follow && ac) { const a = loc([ac.lat, ac.lon]); view.cx = a[0]; view.cy = a[1]; }
   g.lineWidth = 1 * dpr;
+  if (base && baseImg && baseImg.complete && baseImg.naturalWidth && baseMode) {   // aerial image, north-up, by its corners
+    const b = base.bounds, a = P([b.north, b.west]), c = P([b.south, b.east]);
+    g.globalAlpha = baseMode === 2 ? 1 : 0.55; g.drawImage(baseImg, a[0], a[1], c[0] - a[0], c[1] - a[1]); g.globalAlpha = 1;
+  }
   // grid
   const steps = [5, 10, 25, 50, 100, 250, 500, 1000]; const step = steps.find(s => s * view.k >= 70 * dpr) || 1000;
   g.strokeStyle = '#1a1e26'; g.beginPath();
@@ -248,6 +258,7 @@ function draw() {
   g.strokeStyle = '#d8dde6'; g.lineWidth = 2 * dpr; g.beginPath(); g.moveTo(bx, by); g.lineTo(bx + sb, by); g.stroke(); g.lineWidth = dpr;
   g.fillStyle = '#d8dde6'; g.font = (12 * dpr) + 'px system-ui'; g.fillText(step + ' m', bx, by - 6 * dpr);
   g.fillText('N ↑', cv.width - 34 * dpr, 50 * dpr);
+  if (base && baseMode) { g.font = (10 * dpr) + 'px system-ui'; g.fillStyle = '#8a93a3'; g.fillText(base.credit, bx, by - 22 * dpr); }
 }
 
 const CLS = {IDLE: '#8a93a3', PREFLIGHT: '#5aa9ff', DONE: '#b48cff', FAILSAFE: '#ff5d5d', PILOT_OVERRIDE: '#ff5d5d', LAND: '#f5b041', RETURN_HOME: '#f5b041', TARGET_SEARCH: '#f5b041', TARGET_ID: '#f5b041'};
@@ -350,6 +361,7 @@ function edShow(j) {
   edButtons();
   if (editing && draft) {   // keep the draft in view (it may be a different field)
     const pts = [].concat(draft.fence || [], draft.route || []);
+    if (pts.length) loadBase([pts.reduce((a, p) => a + p[0], 0) / pts.length, pts.reduce((a, p) => a + p[1], 0) / pts.length]);
     if (!origin && pts.length) origin = pts[0];
     if (origin && pts.some(p => { const s = P(p); return s[0] < 0 || s[1] < 0 || s[0] > cv.width || s[1] > cv.height; })) fit();
   }
@@ -362,6 +374,40 @@ async function edCheck() {
   if (seq === edSeq) edShow(j);   // drop answers to older drafts
 }
 function edSchedule() { clearTimeout(edTimer); edTimer = setTimeout(edCheck, 300); }
+const ED_BOX = {fence: 'geofence corners', waypoints: 'waypoints', search_center: 'search centre'};
+function edMark() {
+  ED_TEXT.forEach(k => $('ed-' + k).classList.toggle('target', k === edTarget));
+  $('ed-clickhint').textContent = 'Click the map to add a point to: ' + ED_BOX[edTarget] + ' (click a box to choose).';
+}
+ED_TEXT.forEach(k => $('ed-' + k).addEventListener('focus', () => { edTarget = k; edMark(); }));
+function screenToLatLon(e) {
+  const dpr = window.devicePixelRatio || 1, r = cv.getBoundingClientRect();
+  const x = view.cx + ((e.clientX - r.left) * dpr - cv.width / 2) / view.k, y = view.cy - ((e.clientY - r.top) * dpr - cv.height / 2) / view.k;
+  const lat = origin[0] + y / (R * rad);
+  return [lat, origin[1] + x / (R * rad * Math.cos((lat + origin[0]) / 2 * rad))];
+}
+const fmt7 = v => v.toFixed(7).replace(/0+$/, '').replace(/\.$/, '');
+cv.addEventListener('mousedown', e => { down = [e.clientX, e.clientY]; });
+cv.addEventListener('click', e => {   // editor: a click (not a drag) adds the point under the cursor
+  if (!editing || !origin || (down && Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4)) return;
+  const p = screenToLatLon(e), text = fmt7(p[0]) + ', ' + fmt7(p[1]), box = $('ed-' + edTarget);
+  if (edTarget === 'search_center') box.value = text;
+  else box.value = (box.value && !box.value.endsWith('\n') ? box.value + '\n' : box.value) + text;
+  box.dispatchEvent(new Event('input'));
+});
+async function loadBase(point) {
+  const qs = point ? '?lat=' + point[0] + '&lon=' + point[1] : '';
+  if (qs === baseQ && base !== null) return;
+  try {
+    const j = await (await fetch('/basemap' + qs)).json();
+    baseQ = qs;
+    if (!j.map) { base = null; baseImg = null; $('imgbtn').hidden = true; draw(); return; }
+    $('imgbtn').hidden = false;
+    if (!base || base.url !== j.map.url) { baseImg = new Image(); baseImg.onload = draw; baseImg.src = j.map.url; }
+    base = j.map; draw();
+  } catch (e) { /* no imagery is fine */ }
+}
+$('imgbtn').onclick = () => { baseMode = (baseMode + 1) % 3; $('imgbtn').textContent = 'Imagery: ' + ['off', 'dim', 'bright'][baseMode]; draw(); };
 async function edOpen() {
   let j;
   try { j = await (await fetch('/mission')).json(); } catch (e) { $('msg').textContent = 'mission editor: ' + e; return; }
@@ -371,11 +417,11 @@ async function edOpen() {
   $('ed-msg').textContent = '';
   editing = true; draft = null; $('editor').hidden = false; $('lg-draft').style.display = 'block';
   $('editbtn').classList.add('on'); $('editbtn').textContent = 'Editing mission (draft in purple)';
-  edKind(); edCheck();
+  edKind(); edMark(); edCheck();
 }
 function edClose() {
   editing = false; draft = null; edOK = false; $('editor').hidden = true; $('lg-draft').style.display = 'none';
-  $('editbtn').classList.remove('on'); $('editbtn').textContent = 'Edit mission'; draw();
+  $('editbtn').classList.remove('on'); $('editbtn').textContent = 'Edit mission'; loadBase(null); draw();
 }
 $('editbtn').onclick = () => { if (editing) edClose(); else edOpen(); };
 $('ed-close').onclick = edClose;
@@ -402,6 +448,7 @@ async function poll() {
   setTimeout(poll, 250);
 }
 poll();
+loadBase(null); setInterval(() => { if (!editing) { baseQ = null; loadBase(null); } }, 15000);
 </script></body></html>"""
 
 
@@ -422,7 +469,8 @@ def to_json(obj) -> bytes:
 
 
 def serve(autonomy, host: str = "0.0.0.0", port: int = 8081, token: str | None = None,
-          actions: dict | None = None, mission_path: str | None = None) -> ThreadingHTTPServer:
+          actions: dict | None = None, mission_path: str | None = None,
+          maps_dir: str | None = None) -> ThreadingHTTPServer:
     """`actions`: name -> (label, callable), exposed as POST /sim/<name> (simulator fault injection).
     `mission_path`: the file the mission editor saves to; None = load edited missions without saving."""
     actions = actions or {}
@@ -459,11 +507,11 @@ def serve(autonomy, host: str = "0.0.0.0", port: int = 8081, token: str | None =
         def log_message(self, *args):
             pass
 
-        def _send(self, code, body: bytes, ctype="text/plain; charset=utf-8"):
+        def _send(self, code, body: bytes, ctype="text/plain; charset=utf-8", cache="no-store"):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache)
             self.end_headers()
             self.wfile.write(body)
 
@@ -471,6 +519,23 @@ def serve(autonomy, host: str = "0.0.0.0", port: int = 8081, token: str | None =
             path = self.path.split("?")[0]
             if path == "/":
                 self._send(HTTPStatus.OK, PAGE.encode(), "text/html; charset=utf-8")
+            elif path == "/basemap":
+                qs = parse_qs(urlsplit(self.path).query)
+                try:
+                    point = (float(qs["lat"][0]), float(qs["lon"][0]))
+                except (KeyError, ValueError, IndexError):
+                    point = basemap.mission_point(autonomy.mission)
+                info = basemap.find(maps_dir, point) if maps_dir else None
+                out = None if not info else {
+                    "url": f"/basemap/{info['name']}.jpg?v={info['mtime']}", "bounds": info["bounds"],
+                    "credit": info.get("credit", basemap.CREDIT), "source": info.get("source", "")}
+                self._send(HTTPStatus.OK, to_json({"map": out}), "application/json")
+            elif path.startswith("/basemap/") and path.endswith(".jpg"):
+                name = path[len("/basemap/"):-len(".jpg")]
+                info = basemap.load(Path(maps_dir) / f"{name}.json") if maps_dir and basemap.NAME_RE.match(name) else None
+                if not info:
+                    return self._send(HTTPStatus.NOT_FOUND, b"not found")
+                self._send(HTTPStatus.OK, info["path"].read_bytes(), "image/jpeg", cache="max-age=86400")
             elif path == "/favicon.ico":
                 self._send(HTTPStatus.NO_CONTENT, b"")
             elif path == "/mission":
