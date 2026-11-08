@@ -366,6 +366,11 @@ class MavVehicle(Vehicle):
         self.commanded_mode, self.t_mode_commanded = mode, time.monotonic()
         result = self.command_result(ml.MAV_CMD_DO_SET_MODE, ml.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, number)
         ok = result in ACK_OK
+        if ok:
+            # The grace window for the heartbeat to show the new mode starts at the ACK: over a link
+            # that needed retries, the time spent waiting must not count, or the override guard reads
+            # "commanded X, FC still shows Y after 3 s" as someone else's mode change.
+            self.t_mode_commanded = time.monotonic()
         self.last_mode_denied = result is not None and not ok
         if not ok:
             # Keep `mode` expected: with only the ACK lost, the FC may still switch to it, and that

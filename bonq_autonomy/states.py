@@ -54,6 +54,12 @@ def ensure_mode(ctx: Context, mode: str) -> bool:
     return v.set_mode(mode)
 
 
+def mode_failed(ctx: Context, mode: str) -> str:
+    """Why a mode command failed, for the transition reason: an explicit refusal and no answer at all
+    (link down, ACK lost) point at different problems."""
+    return f"FC refused {mode}" if ctx.vehicle.last_mode_denied else f"no reply from the FC to {mode} (link?)"
+
+
 def payload_command(ctx: Context, release: bool) -> bool:
     """Open (release) or close (hold) the payload release, by the mission's method."""
     p, v = ctx.mission.payload, ctx.vehicle
@@ -274,7 +280,7 @@ class Takeoff(State):
     def enter(self, ctx, **_):
         v, alt = ctx.vehicle, ctx.mission.takeoff_alt_m
         if not v.set_mode("GUIDED"):
-            return Transition("IDLE", "FC refused GUIDED")
+            return Transition("IDLE", mode_failed(ctx, "GUIDED"))
         if not v.arm():
             return Transition("IDLE", "FC refused to arm (see FC messages)")
         # A lost ACK is not a refusal: whether we are climbing is decided from telemetry in tick().
@@ -299,7 +305,8 @@ class Takeoff(State):
             return None
         if t.alt_rel is not None and t.alt_rel >= 0.9 * ctx.mission.takeoff_alt_m:
             return Transition("HOVER", "takeoff altitude reached",
-                              {"then": "NAV_WAYPOINTS", "seconds": ctx.mission.hover_s})
+                              {"then": "NAV_WAYPOINTS", "seconds": ctx.mission.hover_s,
+                               "alt": ctx.mission.takeoff_alt_m})
         return None
 
     def on_timeout(self, ctx):
@@ -310,13 +317,14 @@ class Hover(State):
     """Hold position for a while, then continue to `then`."""
     name = "HOVER"
 
-    def enter(self, ctx, then="NAV_WAYPOINTS", seconds=3.0, **_):
+    def enter(self, ctx, then="NAV_WAYPOINTS", seconds=3.0, alt=None, **_):
         t = ctx.vehicle.tel
         self.then, self.seconds = then, seconds
-        self.hold = (t.lat, t.lon, t.alt_rel)
+        # after TAKEOFF (handed over at 90 % of the climb) hold the takeoff altitude, not where we are
+        self.hold = (t.lat, t.lon, alt if alt is not None else t.alt_rel)
         self.resend = Every(1.0)
         if not ensure_mode(ctx, "GUIDED"):
-            return Transition("FAILSAFE", "FC refused GUIDED")
+            return Transition("FAILSAFE", mode_failed(ctx, "GUIDED"))
         return None
 
     def tick(self, ctx):
@@ -341,7 +349,7 @@ class NavWaypoints(State):
         self.set_timeout(ctx, 60 + 2 * dist / max(m.cruise_speed_ms, 1.0))
         self.last_point = route[-1]
         if not ensure_mode(ctx, "AUTO"):
-            return Transition("FAILSAFE", "FC refused AUTO")
+            return Transition("FAILSAFE", mode_failed(ctx, "AUTO"))
         return None
 
     def tick(self, ctx):
@@ -377,7 +385,7 @@ class TargetSearch(State):
         self.recent: list[Fix] = []
         self.resend = Every(1.0)
         if not ensure_mode(ctx, "GUIDED"):
-            return Transition("FAILSAFE", "FC refused GUIDED")
+            return Transition("FAILSAFE", mode_failed(ctx, "GUIDED"))
         return None
 
     def tick(self, ctx):
@@ -433,7 +441,7 @@ class TargetId(State):
         self.standoff, self.t_close = None, None
         self.set_timeout(ctx, 120)
         if not ensure_mode(ctx, "GUIDED"):
-            return Transition("FAILSAFE", "FC refused GUIDED")
+            return Transition("FAILSAFE", mode_failed(ctx, "GUIDED"))
         return None
 
     def tick(self, ctx):
@@ -507,7 +515,7 @@ class PayloadDrop(State):
         self.resend = Every(1.0)
         self.set_timeout(ctx, 90)
         if not ensure_mode(ctx, "GUIDED"):
-            return Transition("FAILSAFE", "FC refused GUIDED")
+            return Transition("FAILSAFE", mode_failed(ctx, "GUIDED"))
         return None
 
     def tick(self, ctx):
@@ -549,7 +557,7 @@ class Strike(State):
         self.resend = Every(1.0)
         self.set_timeout(ctx, 120)
         if not ensure_mode(ctx, "GUIDED"):
-            return Transition("FAILSAFE", "FC refused GUIDED")
+            return Transition("FAILSAFE", mode_failed(ctx, "GUIDED"))
         return None
 
     def tick(self, ctx):
@@ -563,7 +571,7 @@ class Strike(State):
                 if v.mode_is_foreign():
                     return None  # pilot / FC just took over: the override guard hands over
                 if not v.set_mode("LAND"):
-                    return Transition("FAILSAFE", "FC refused LAND")
+                    return Transition("FAILSAFE", mode_failed(ctx, "LAND"))
                 self.phase = "descend"
                 # its own deadline: a long align in wind must not time out the descent near the ground
                 self.set_timeout(ctx, 30 + s.approach_alt_m / 0.5)
@@ -587,7 +595,7 @@ class ReturnHome(State):
     def enter(self, ctx, **_):
         self.set_timeout(ctx, 900)
         if not ensure_mode(ctx, ctx.mission.end):
-            return Transition("FAILSAFE", f"FC refused {ctx.mission.end}", {"action": "LAND"})
+            return Transition("FAILSAFE", mode_failed(ctx, ctx.mission.end), {"action": "LAND"})
         return None
 
     def tick(self, ctx):
@@ -604,7 +612,7 @@ class Land(State):
 
     def enter(self, ctx, **_):
         if not ctx.vehicle.set_mode("LAND"):
-            return Transition("FAILSAFE", "FC refused LAND", {"action": "LAND"})
+            return Transition("FAILSAFE", mode_failed(ctx, "LAND"), {"action": "LAND"})
         return None
 
     def tick(self, ctx):
@@ -674,8 +682,11 @@ class PilotOverride(State):
         v = ctx.vehicle
         if not self.restore or v.tel.mode != self.ours:
             return
-        if v.switch_mode() != self.switch0:
-            self.restore = False        # the pilot has moved the switch since: whatever it says now wins
+        if v.switch_mode() not in (self.switch0, self.mode):
+            # The pilot has moved the switch again, somewhere else: whatever it says now wins. (Reaching
+            # self.mode is not a new move - it is the debounced reading catching up with the flip that
+            # caused this hand-over, when the FC's heartbeat reported it first.)
+            self.restore = False
             return
         self.restore = False
         ok = v.set_mode(self.mode)

@@ -49,6 +49,10 @@ class SimVehicle:
     def __init__(self, home: tuple[float, float], connect: str = "tcpin:127.0.0.1:5760", speedup: float = 1.0,
                  rate_hz: float = 50.0, speed_ms: float = 8.0, battery_drain_pct_min: float = 3.0, seed: int = 0):
         self.conn = mavutil.mavlink_connection(connect, source_system=1, source_component=1)
+        # drop_link() must silence everything, not only the periodic streams: one-shot messages
+        # (MISSION_ITEM_REACHED, STATUSTEXT) used to leak through a "dead" link.
+        raw_write = self.conn.write
+        self.conn.write = lambda buf: None if time.monotonic() < self.link_down_until else raw_write(buf)
         self.speedup, self.rate_hz = speedup, rate_hz
         self.home = home
         self.lat, self.lon, self.alt = home[0], home[1], 0.0

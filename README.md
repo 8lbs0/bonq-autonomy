@@ -22,7 +22,7 @@ bonq_autonomy/
   sim.py        fake ArduCopter over real MAVLink + fake camera, for end-to-end tests
 missions/       example missions (placeholder field - replace the coordinates)
 params/         bonq_fc.param: the flight controller's ArduPilot parameters (load in Mission Planner)
-sitl/           ArduPilot SITL in Docker, with params mirroring the FC
+sitl/           ArduPilot SITL in Docker, with params mirroring the FC; scenarios.py flies 6 scripted checks
 ```
 
 ```bash
@@ -47,14 +47,22 @@ replace every coordinate and set the measured `camera_pitch_deg`.
 
 ## Work in progress (as of 2026-11-06)
 
-Validated in the built-in simulator only (`python -m pytest`, 97 tests). Not yet done:
+Validated in the built-in simulator only (`python -m pytest`, 105 tests). Not yet done:
 
 - **Battery params are placeholders.** `params/bonq_fc.param` is set for a 6S 3500 mAh LiPo; the
   PACK-DEPENDENT values (top of the file) and `failsafe.cells` / `min_cell_v` /
   `preflight_min_cell_v` in the mission must be set once the flight pack is chosen.
-- **Not run on real ArduPilot yet:** the new params in SITL, `DO_GRIPPER`, mode-switch watching
-  (`RC_CHANNELS` / `FLTMODE_CH`), takeoff-without-ACK, restart-in-flight recovery (`data/autonomy_flying` marker). Do bring-up
-  steps 2-3 in `AUTONOMY.md` (SITL, then props-off bench) before flying.
+- **ArduPilot SITL (Copter 4.7, 2026-11-07): all 6 scenarios in `sitl/scenarios.py` pass** -
+  waypoints, payload (`DO_GRIPPER` closes at 1100 before takeoff, opens at 1900 over the target),
+  strike, pilot mode switch on channel 6, restart in flight (marker -> FAILSAFE RTL), and a
+  ground-station GUIDED flight left alone. Not covered in SITL: takeoff-without-ACK and FAILSAFE
+  hand-over while the link is down (built-in simulator only). Next: props-off bench (`AUTONOMY.md`
+  step 3). ArduPilot refuses to arm unless the throttle stick is low ("Throttle (RC3) is not neutral").
+- **Open: FAILSAFE hand-over during a link outage.** If the pilot flips the mode switch while
+  FAILSAFE's RTL is still unacknowledged, ~1 in 20 simulator runs ends in RTL (or without the hand-over)
+  instead of the pilot's mode. `test_pilot_switch_during_unacknowledged_failsafe_wins` is marked xfail
+  until it is known whether that is the 6x-speed test or the code. The normal hand-over (link up) and
+  the mode-switch check in SITL pass.
 - **Transmitter-dependent:** `FLTMODE_CH` / `FLTMODE1..6` and `RC7_OPTION` (E-stop) assume a
   3-position switch on channel 6 (ELRS sends channel 5 as 2-position only) and the E-stop on
   channel 7 - check on the bench.
