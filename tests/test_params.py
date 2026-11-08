@@ -65,8 +65,11 @@ def test_companion_link_matches_the_cli_defaults():
     assert FC["SERIAL1_PROTOCOL"] == 2 and FC["SERIAL1_BAUD"] == 921 and FC["BRD_SER1_RTSCTS"] == 0
 
 
-def test_osd_port_is_displayport():
-    assert FC["SERIAL7_PROTOCOL"] == 42 and FC["OSD_TYPE"] == 5    # 16 would be ESC telemetry
+def test_esc_telemetry_port():
+    # MicoAir743v2: UART7 is RX-only on the ESC harness = AM32 serial ESC telemetry (16). DisplayPort
+    # (42) lives on SERIAL2 (DJI connector); 42 on SERIAL7 would lose ESC current / voltage logging.
+    assert FC["SERIAL7_PROTOCOL"] == 16
+    assert "OSD_TYPE" not in FC            # the board default (onboard analog OSD)
 
 
 def test_rangefinder_is_a_serial_benewake_pointing_down():
