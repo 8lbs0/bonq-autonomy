@@ -16,9 +16,10 @@
 the page as http://<pi>:8081/?token=<token>. POSTs carrying an Origin header from another site are
 refused, so a web page open in the operator's browser can't press Start.
 
-The map is drawn in local metres around home with no map tiles, so it works with no internet at
-the field. The RC transmitter's mode switch and kill switch remain the primary safety controls -
-this page is not a substitute for them.
+The map is drawn in local metres around home with no online map tiles, so it works with no internet
+at the field; an aerial image of the field downloaded beforehand (`bonq-auto basemap`, in --maps) is
+drawn underneath when there is one. The RC transmitter's mode switch and kill switch remain the
+primary safety controls - this page is not a substitute for them.
 """
 
 from __future__ import annotations
