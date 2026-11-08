@@ -98,7 +98,8 @@ def _serve_and_run(auto, args, stop: threading.Event, until=None, actions=None):
     if args.port:
         from .control import serve
 
-        serve(auto, port=args.port, token=args.token, actions=actions)
+        serve(auto, port=args.port, token=args.token, actions=actions,
+              mission_path=getattr(args, "mission_path", None))
         # A one-off token is only usable if printed. A configured one (--token / $BONQ_TOKEN, the
         # service's /etc/default/bonq-autonomy) is not: stdout ends up in the journal, which more
         # people can read than the token file.
@@ -140,6 +141,7 @@ def cmd_run(args):
     else:
         vision = UdpVision(port=args.vision_port) if m.needs_target else None
     auto = Autonomy(v, vision, m, log_path=log, echo=_printer(time.monotonic()), run_marker=args.run_marker)
+    args.mission_path = str(Path(args.mission).resolve())   # the operator page's mission editor saves here
     v.log = auto.event
     print(f"logging to {log}", flush=True)
 

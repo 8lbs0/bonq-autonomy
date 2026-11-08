@@ -12,12 +12,13 @@ bonq_autonomy/
   vision.py     UDP detection feed from bonq-vision (wire format v1 documented here)
   geo.py        flat-earth geodesy, camera ray <-> ground point
   mission.py    mission YAML + every pre-flight check on it
+  mission_edit.py  the operator page's mission editor: coordinates as text (decimal / DMS / DDM), save + backup
   fsm.py        generic state machine (guards -> timeout -> state tick)
   states.py     IDLE PREFLIGHT TAKEOFF HOVER NAV_WAYPOINTS TARGET_SEARCH TARGET_ID
                 PAYLOAD_DROP STRIKE RETURN_HOME LAND FAILSAFE PILOT_OVERRIDE DONE
   guards.py     operator abort, FC link, pilot override, GNSS sanity, geofence, battery, vision
   autonomy.py   tick loop, flight log (JSONL), status
-  control.py    operator page :8081: live map + Start / Abort / Land / Reset (+ sim fault buttons)
+  control.py    operator page :8081: live map + Start / Abort / Land / Reset, mission editor (+ sim fault buttons)
   mapview.py    what the map draws: fence, route, search points, trail, camera footprint, fixes
   sim.py        fake ArduCopter over real MAVLink + fake camera, for end-to-end tests
 missions/       example missions (placeholder field - replace the coordinates)
@@ -40,6 +41,8 @@ bonq-auto run missions/<field>.yaml                             # operator page 
 bonq-auto run missions/sim_waypoints.yaml --connect tcp:127.0.0.1:5760   # against ArduPilot SITL
 ```
 
+Missions can be edited on the operator page (**Edit mission**: type or paste coordinates, see them on
+the map, saved and loaded only on the ground, previous file kept in `missions/.mission-backups/`).
 Missions only arm when Start is pressed on the operator page (token required). The RC transmitter
 (mode switch, emergency stop) always overrides: if the pilot moves the mode switch or the flight
 mode changes outside autonomy, it stops commanding. Copy a `missions/sim_*.yaml` for the real field:
@@ -47,7 +50,7 @@ replace every coordinate and set the measured `camera_pitch_deg`.
 
 ## Work in progress (as of 2026-11-06)
 
-Validated in the built-in simulator (`python -m pytest`, 105 tests) and in ArduPilot SITL (below);
+Validated in the built-in simulator (`python -m pytest`, 145 tests) and in ArduPilot SITL (below);
 not yet on hardware. Not yet done:
 
 - **Battery params are placeholders.** `params/bonq_fc.param` is set for a 6S 3500 mAh LiPo; the

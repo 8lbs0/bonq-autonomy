@@ -5,6 +5,10 @@
                         with it would be accepted, so a page opened without the token says so at once
     POST /cmd/<name>    start | abort | land | reset      (header X-Token when a token is set)
     POST /sim/<fault>   simulator only: inject a fault (GPS glitch, low battery, link drop, ...)
+    GET  /mission       the mission editor's fields (coordinates as text) and where it saves
+    POST /mission/check {"fields": {...}} -> parse errors, mission problems, preview geometry
+    POST /mission/save  same, then load it (only in IDLE / DONE, disarmed) and write the mission file,
+                        keeping the previous one in .mission-backups/ (simulator: load only)
 
 `bonq-auto run` always has a token (--token, $BONQ_TOKEN, or a random one printed at start): open
 the page as http://<pi>:8081/?token=<token>. POSTs carrying an Origin header from another site are
@@ -21,14 +25,19 @@ import hmac
 import json
 import math
 import threading
+from datetime import datetime
 from urllib.parse import urlsplit
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from . import mission_edit
+
+MAX_BODY = 64 * 1024
+
 PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>BONQ autonomy</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-:root{--bg:#0f1115;--panel:#171a21;--line:#2a2f3a;--txt:#d8dde6;--dim:#8a93a3;--ok:#3ecf8e;--bad:#ff5d5d;--warn:#f5b041;--info:#5aa9ff}
+:root{--bg:#0f1115;--panel:#171a21;--line:#2a2f3a;--txt:#d8dde6;--dim:#8a93a3;--ok:#3ecf8e;--bad:#ff5d5d;--warn:#f5b041;--info:#5aa9ff;--draft:#b48cff}
 *{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--txt);font:14px system-ui,sans-serif}
 #app{display:grid;grid-template-columns:1fr 380px;height:100vh}
 #mapwrap{position:relative;min-height:320px}canvas{display:block;width:100%;height:100%;cursor:grab}
@@ -52,6 +61,20 @@ table{width:100%;border-collapse:collapse}td{padding:3px 0;border-bottom:1px sol
 #msg{color:var(--dim);font-size:12px;min-height:16px}
 #lock{display:none;background:var(--bad);color:#fff;font-weight:600;padding:10px;border-radius:6px;margin-bottom:10px}
 .btns.locked button{opacity:.35}
+#editbtn{width:100%;margin:0 0 8px;padding:9px;border:1px solid var(--line);border-radius:6px;background:#232834;color:var(--txt);font-weight:600;cursor:pointer}
+#editbtn.on{border-color:var(--draft);color:var(--draft)}
+#editor{border:1px solid var(--line);border-radius:6px;padding:10px;margin-bottom:8px;background:#12151b}
+#editor[hidden],#editor [hidden]{display:none!important}
+#editor label{display:block;font-size:12px;color:var(--dim);margin:8px 0 3px}
+#editor input,#editor select,#editor textarea{width:100%;background:#0f1115;color:var(--txt);border:1px solid var(--line);border-radius:5px;padding:6px 8px;font:13px ui-monospace,Consolas,monospace}
+#editor textarea{resize:vertical}
+#editor .row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+#editor .bad-input{border-color:var(--bad)}
+#editor .err{color:var(--bad);font-size:12px;margin-top:3px;white-space:pre-line}
+.ed-hint{font-size:11px;color:var(--dim);margin-top:4px}
+#ed-problems{margin-top:10px;font-size:12px;display:grid;gap:3px}
+#ed-save{background:var(--draft);color:#1b1030}#ed-save:disabled{opacity:.4;cursor:not-allowed}
+#ed-close{background:#3a4050;color:#fff}
 @media (max-width:900px){#app{grid-template-columns:1fr;grid-template-rows:55vh auto;height:auto}#side{border-left:0;border-top:1px solid var(--line)}}
 </style></head><body><div id="app">
 <div id="mapwrap"><canvas id="map"></canvas>
@@ -63,6 +86,7 @@ table{width:100%;border-collapse:collapse}td{padding:3px 0;border-bottom:1px sol
   <div><i style="background:#f5b041"></i>search points / candidate fixes</div>
   <div><i style="background:#3ecf8e"></i>confirmed fixes / locked target</div>
   <div id="lg-sim" style="display:none"><i style="background:#ff2d55"></i>sim: true target / decoys</div>
+  <div id="lg-draft" style="display:none"><i style="background:#b48cff"></i>mission being edited</div>
  </div></div>
 <div id="side">
  <div id="lock">CONTROLS LOCKED: this page was opened without the current token, so Start, Abort and
@@ -72,6 +96,39 @@ table{width:100%;border-collapse:collapse}td{padding:3px 0;border-bottom:1px sol
  <div class="btns" id="cmds"><button id="start">Start mission</button><button id="abort">Abort (RTL)</button>
   <button id="land">Land now</button><button id="reset">Reset</button></div>
  <div id="msg"></div>
+ <button id="editbtn">Edit mission</button>
+ <div id="editor" hidden>
+  <div id="ed-note" class="ed-hint"></div>
+  <label for="ed-kind">Mission type</label>
+  <select id="ed-kind"><option value="waypoints">waypoints</option><option value="payload">payload</option><option value="strike">strike</option></select>
+  <label for="ed-name">Name</label><input id="ed-name" autocomplete="off">
+  <label for="ed-fence">Geofence corners, one per line</label>
+  <textarea id="ed-fence" rows="5" spellcheck="false"></textarea><div class="err" id="er-fence"></div>
+  <div class="ed-hint">Accepts 32.781349, -117.068395 &middot; 32&deg;46'52.9"N 117&deg;04'06.2"W &middot; N32 46.881 W117 04.104</div>
+  <div class="row">
+   <div><label for="ed-fence_max_alt_m">Fence ceiling (m)</label><input id="ed-fence_max_alt_m" inputmode="decimal"></div>
+   <div><label for="ed-fence_action">On fence breach</label><select id="ed-fence_action"><option>RTL</option><option>LAND</option></select></div>
+   <div><label for="ed-end">At the end</label><select id="ed-end"><option>RTL</option><option>LAND</option></select></div>
+  </div>
+  <label for="ed-waypoints">Waypoints in order, one per line</label>
+  <textarea id="ed-waypoints" rows="4" spellcheck="false"></textarea><div class="err" id="er-waypoints"></div>
+  <div class="tgt"><label for="ed-search_center">Search centre (the target's approximate position)</label>
+   <input id="ed-search_center" autocomplete="off" spellcheck="false"><div class="err" id="er-search_center"></div></div>
+  <div class="row">
+   <div><label for="ed-takeoff_alt_m">Takeoff (m)</label><input id="ed-takeoff_alt_m" inputmode="decimal"></div>
+   <div><label for="ed-cruise_alt_m">Cruise (m)</label><input id="ed-cruise_alt_m" inputmode="decimal"></div>
+   <div><label for="ed-cruise_speed_ms">Speed (m/s)</label><input id="ed-cruise_speed_ms" inputmode="decimal"></div>
+  </div>
+  <div class="row tgt">
+   <div><label for="ed-search_alt_m">Search alt (m)</label><input id="ed-search_alt_m" inputmode="decimal"></div>
+   <div><label for="ed-camera_pitch_deg">Camera pitch (&deg;)</label><input id="ed-camera_pitch_deg" inputmode="decimal"></div>
+   <div class="pay"><label for="ed-drop_alt_m">Drop alt (m)</label><input id="ed-drop_alt_m" inputmode="decimal"></div>
+   <div class="stk"><label for="ed-strike_approach_alt_m">Strike approach (m)</label><input id="ed-strike_approach_alt_m" inputmode="decimal"></div>
+  </div>
+  <div id="ed-problems"></div>
+  <div class="btns"><button id="ed-save" disabled>Save &amp; load</button><button id="ed-close">Close</button></div>
+  <div id="ed-msg" class="ed-hint"></div>
+ </div>
  <h3>Aircraft</h3><table id="tel"></table>
  <h3 id="dh">Detail</h3><table id="detail"></table>
  <div id="sim"><h3>Simulator faults</h3><div class="btns" id="simbtns"></div><table id="simtab"></table></div>
@@ -83,6 +140,7 @@ const $ = id => document.getElementById(id);
 const cv = $('map'), g = cv.getContext('2d');
 const q = new URLSearchParams(location.search);
 let S = null, origin = null, view = {cx: 0, cy: 0, k: 2}, fitted = false, follow = q.get('follow') === '1';
+let editing = false, draft = null, edTimer = null, edSeq = 0, edOK = false;
 const fixedScale = parseFloat(q.get('scale')) || 0;   // ?scale=8 -> 8 px per metre (with ?follow=1: zoomed chase view)
 const R = 6371000, rad = Math.PI / 180;
 
@@ -95,6 +153,7 @@ function P(p) { return scr(loc(p)); }
 function fit() {
   if (!S || !origin) return;
   const G = S.geometry, pts = [].concat(G.fence || [], G.route || [], G.search || []);
+  if (editing && draft) pts.push(...(draft.fence || []), ...(draft.route || []), ...(draft.search || []));
   if (S.map.aircraft) pts.push([S.map.aircraft.lat, S.map.aircraft.lon]);
   if (G.home) pts.push(G.home);
   if (!pts.length) return;
@@ -145,6 +204,15 @@ function draw() {
     line(r); g.strokeStyle = '#5aa9ff88'; g.lineWidth = 1.5 * dpr; g.stroke(); g.lineWidth = dpr;
     G.route.forEach((p, i) => { dot(p, 4 * dpr, '#5aa9ff');
       if (!G.search_center || p[0] !== G.search_center[0] || p[1] !== G.search_center[1]) label(p, 'WP' + (i + 1), '#5aa9ff'); });
+  }
+  if (editing && draft) {   // the mission being edited, in purple over the loaded one
+    const D = draft, col = '#b48cff';
+    if (D.fence && D.fence.length > 2) { line(D.fence, true); g.setLineDash([3 * dpr, 4 * dpr]); g.strokeStyle = col; g.lineWidth = 2 * dpr; g.stroke(); g.setLineDash([]); g.lineWidth = dpr; }
+    if (D.route && D.route.length) {
+      line(G.home ? [G.home].concat(D.route) : D.route); g.strokeStyle = col; g.lineWidth = 2 * dpr; g.stroke(); g.lineWidth = dpr;
+      D.route.forEach((p, i) => { dot(p, 4 * dpr, col); label(p, 'new ' + (i + 1), col, 8, 14, 7); });
+    }
+    (D.search || []).forEach(p => dot(p, 4 * dpr, null, col));
   }
   if (G.home) { dot(G.home, 6 * dpr, '#0f1115', '#d8dde6'); label(G.home, 'H', '#d8dde6', -4, 4, 5); }
   // search points
@@ -241,6 +309,87 @@ cv.addEventListener('wheel', e => { e.preventDefault(); const dpr = window.devic
   view.cx = wx - (mx - cv.width / 2) / view.k; view.cy = wy + (my - cv.height / 2) / view.k; draw(); }, {passive: false});
 window.addEventListener('resize', draw);
 
+const ED = ['kind', 'name', 'fence', 'fence_max_alt_m', 'fence_action', 'end', 'waypoints', 'search_center',
+            'takeoff_alt_m', 'cruise_alt_m', 'cruise_speed_ms', 'search_alt_m', 'camera_pitch_deg', 'drop_alt_m',
+            'strike_approach_alt_m'];
+const ED_TEXT = ['fence', 'waypoints', 'search_center'];
+const ED_LABEL = {kind: 'Mission type', name: 'Name', fence_max_alt_m: 'Fence ceiling', fence_action: 'On fence breach',
+  end: 'At the end', takeoff_alt_m: 'Takeoff', cruise_alt_m: 'Cruise', cruise_speed_ms: 'Speed', search_alt_m: 'Search alt',
+  camera_pitch_deg: 'Camera pitch', drop_alt_m: 'Drop alt', strike_approach_alt_m: 'Strike approach', _mission: 'Mission file'};
+function edFields() { const f = {}; ED.forEach(k => { f[k] = $('ed-' + k).value; }); return f; }
+function edKind() {
+  const k = $('ed-kind').value;
+  document.querySelectorAll('#editor .tgt').forEach(e => { e.hidden = k === 'waypoints'; });
+  document.querySelectorAll('#editor .pay').forEach(e => { e.hidden = k !== 'payload'; });
+  document.querySelectorAll('#editor .stk').forEach(e => { e.hidden = k !== 'strike'; });
+}
+function edOnGround() { return !!S && (S.state === 'IDLE' || S.state === 'DONE') && !(S.telemetry && S.telemetry.armed); }
+function edButtons() {
+  const ground = edOnGround();
+  $('ed-save').disabled = !edOK || !ground || (S && S.token_ok === false);
+  $('ed-save').title = !ground ? 'Saving works on the ground only (IDLE or DONE)' : (!edOK ? 'Fix the problems listed above first' : '');
+}
+async function edPost(path) {
+  const r = await fetch(path, {method: 'POST', headers: {'X-Token': tok, 'Content-Type': 'application/json'},
+                               body: JSON.stringify({fields: edFields()})});
+  const text = await r.text();
+  try { return JSON.parse(text); } catch (e) { return {ok: false, message: text}; }
+}
+function edShow(j) {
+  const errs = j.errors || {};
+  ED.forEach(k => $('ed-' + k).classList.toggle('bad-input', !!errs[k]));
+  ED_TEXT.forEach(k => { $('er-' + k).textContent = (errs[k] || '').split('; ').join('\n'); });
+  const box = $('ed-problems'); box.innerHTML = '';
+  const add = (cls, text) => { const d = document.createElement('div'); d.className = cls; d.textContent = text; box.appendChild(d); };
+  Object.entries(errs).forEach(([k, v]) => { if (!ED_TEXT.includes(k)) add('bad', (ED_LABEL[k] || k) + ': ' + v); });
+  (j.problems || []).forEach(p => add('bad', p));
+  if (j.message && !j.ok) add('bad', j.message);
+  if (j.ok && j.summary) add('ok', 'Passes every check: ' + j.summary.route_points + ' route points, ' + j.summary.route_m + ' m.');
+  edOK = !!j.ok;
+  if (j.preview) draft = j.preview;
+  edButtons();
+  if (editing && draft) {   // keep the draft in view (it may be a different field)
+    const pts = [].concat(draft.fence || [], draft.route || []);
+    if (!origin && pts.length) origin = pts[0];
+    if (origin && pts.some(p => { const s = P(p); return s[0] < 0 || s[1] < 0 || s[0] > cv.width || s[1] > cv.height; })) fit();
+  }
+  draw();
+}
+async function edCheck() {
+  const seq = ++edSeq;
+  let j;
+  try { j = await edPost('/mission/check'); } catch (e) { $('ed-msg').textContent = 'Check failed: ' + e; return; }
+  if (seq === edSeq) edShow(j);   // drop answers to older drafts
+}
+function edSchedule() { clearTimeout(edTimer); edTimer = setTimeout(edCheck, 300); }
+async function edOpen() {
+  let j;
+  try { j = await (await fetch('/mission')).json(); } catch (e) { $('msg').textContent = 'mission editor: ' + e; return; }
+  ED.forEach(k => { $('ed-' + k).value = j.fields[k] == null ? '' : j.fields[k]; });
+  $('ed-note').textContent = j.path ? 'Saves to ' + j.path + '. The previous version is kept in .mission-backups/ next to it.'
+                                    : 'Simulator: loads the mission without writing a file.';
+  $('ed-msg').textContent = '';
+  editing = true; draft = null; $('editor').hidden = false; $('lg-draft').style.display = 'block';
+  $('editbtn').classList.add('on'); $('editbtn').textContent = 'Editing mission (draft in purple)';
+  edKind(); edCheck();
+}
+function edClose() {
+  editing = false; draft = null; edOK = false; $('editor').hidden = true; $('lg-draft').style.display = 'none';
+  $('editbtn').classList.remove('on'); $('editbtn').textContent = 'Edit mission'; draw();
+}
+$('editbtn').onclick = () => { if (editing) edClose(); else edOpen(); };
+$('ed-close').onclick = edClose;
+$('ed-kind').addEventListener('change', edKind);
+ED.forEach(k => { $('ed-' + k).addEventListener('input', edSchedule); $('ed-' + k).addEventListener('change', edSchedule); });
+$('ed-save').onclick = async () => {
+  $('ed-save').disabled = true; $('ed-msg').textContent = 'Saving...';
+  let j;
+  try { j = await edPost('/mission/save'); } catch (e) { $('ed-msg').textContent = 'Save failed: ' + e; edButtons(); return; }
+  $('ed-msg').textContent = j.message || '';
+  if (j.ok) { $('msg').textContent = 'mission: ' + j.message; origin = null; fitted = false; edClose(); }
+  else { edShow(j); }
+};
+
 async function poll() {
   try {
     S = await (await fetch('/status', {headers: {'X-Token': tok}})).json();
@@ -248,7 +397,7 @@ async function poll() {
     $('cmds').classList.toggle('locked', S.token_ok === false);
     const G = S.geometry;
     if (!origin) origin = G.home || (G.fence && G.fence[0]) || (S.map.aircraft && [S.map.aircraft.lat, S.map.aircraft.lon]);
-    panel(); draw();
+    panel(); if (editing) edButtons(); draw();
   } catch (e) { $('state').textContent = 'no connection'; $('reason').textContent = String(e); }
   setTimeout(poll, 250);
 }
@@ -273,9 +422,38 @@ def to_json(obj) -> bytes:
 
 
 def serve(autonomy, host: str = "0.0.0.0", port: int = 8081, token: str | None = None,
-          actions: dict | None = None) -> ThreadingHTTPServer:
-    """`actions`: name -> (label, callable), exposed as POST /sim/<name> (simulator fault injection)."""
+          actions: dict | None = None, mission_path: str | None = None) -> ThreadingHTTPServer:
+    """`actions`: name -> (label, callable), exposed as POST /sim/<name> (simulator fault injection).
+    `mission_path`: the file the mission editor saves to; None = load edited missions without saving."""
     actions = actions or {}
+    save_lock = threading.Lock()
+
+    def check(fields) -> tuple[dict, object]:
+        m, errors = mission_edit.build(autonomy.mission, fields)
+        if errors:
+            return {"ok": False, "errors": errors, "problems": []}, None
+        problems = m.problems()
+        return {"ok": not problems, "errors": {}, "problems": problems, "preview": mission_edit.preview(m),
+                "summary": m.summary()}, m
+
+    def save(fields) -> tuple[int, dict]:
+        with save_lock:
+            res, m = check(fields)
+            if not res["ok"]:
+                return HTTPStatus.BAD_REQUEST, {**res, "message": "Not saved: fix the problems listed first."}
+            when = datetime.now()
+            tmp = mission_edit.write_tmp(mission_path, m) if mission_path else None
+            ok, msg = autonomy.replace_mission(m)
+            if not ok:
+                if tmp:
+                    tmp.unlink(missing_ok=True)
+                return HTTPStatus.CONFLICT, {"ok": False, "message": f"Not loaded: {msg}."}
+            if not tmp:
+                return HTTPStatus.OK, {"ok": True, "message": "Loaded (simulator: no file written)."}
+            backup = mission_edit.commit(mission_path, tmp, when)
+            autonomy.event("mission_saved", path=str(mission_path), backup=str(backup) if backup else None)
+            return HTTPStatus.OK, {"ok": True, "message": f"Loaded and saved to {mission_path}"
+                                   + (f" (previous version: {backup.name})." if backup else ".")}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -293,6 +471,12 @@ def serve(autonomy, host: str = "0.0.0.0", port: int = 8081, token: str | None =
             path = self.path.split("?")[0]
             if path == "/":
                 self._send(HTTPStatus.OK, PAGE.encode(), "text/html; charset=utf-8")
+            elif path == "/favicon.ico":
+                self._send(HTTPStatus.NO_CONTENT, b"")
+            elif path == "/mission":
+                self._send(HTTPStatus.OK, to_json({"fields": mission_edit.editable(autonomy.mission),
+                                                   "path": str(mission_path) if mission_path else None}),
+                           "application/json")
             elif path == "/status":
                 st = dict(autonomy.status())
                 st["token_ok"] = self._token_ok()
@@ -321,6 +505,24 @@ def serve(autonomy, host: str = "0.0.0.0", port: int = 8081, token: str | None =
             if path.startswith("/cmd/"):
                 ok = autonomy.request(path[len("/cmd/"):])
                 return self._send(HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST, b"queued" if ok else b"unknown command")
+            if path in ("/mission/check", "/mission/save"):
+                n = int(self.headers.get("Content-Length") or 0)
+                if not 0 < n <= MAX_BODY:
+                    return self._send(HTTPStatus.BAD_REQUEST, b"missing or oversized body")
+                try:
+                    fields = json.loads(self.rfile.read(n))["fields"]
+                    if not isinstance(fields, dict):
+                        raise ValueError
+                except (ValueError, KeyError, TypeError):
+                    return self._send(HTTPStatus.BAD_REQUEST, b'expected {"fields": {...}}')
+                try:
+                    if path == "/mission/check":
+                        code, res = HTTPStatus.OK, check(fields)[0]
+                    else:
+                        code, res = save(fields)
+                except (OSError, ValueError) as e:      # file system / round-trip trouble: say so, keep serving
+                    code, res = HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": f"Not saved: {e}"}
+                return self._send(code, to_json(res), "application/json")
             if path.startswith("/sim/") and path[len("/sim/"):] in actions:
                 actions[path[len("/sim/"):]][1]()
                 autonomy.event("sim_fault", fault=path[len("/sim/"):])
