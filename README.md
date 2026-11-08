@@ -13,6 +13,7 @@ bonq_autonomy/
   geo.py        flat-earth geodesy, camera ray <-> ground point
   mission.py    mission YAML + every pre-flight check on it
   mission_edit.py  the operator page's mission editor: coordinates as text (decimal / DMS / DDM), save + backup
+  basemap.py    aerial imagery under the map: `bonq-auto basemap` downloads USGS NAIP for the field beforehand
   fsm.py        generic state machine (guards -> timeout -> state tick)
   states.py     IDLE PREFLIGHT TAKEOFF HOVER NAV_WAYPOINTS TARGET_SEARCH TARGET_ID
                 PAYLOAD_DROP STRIKE RETURN_HOME LAND FAILSAFE PILOT_OVERRIDE DONE
@@ -30,6 +31,7 @@ sitl/           ArduPilot SITL in Docker, with params mirroring the FC; scenario
 pip install -e ".[dev]"
 
 bonq-auto check missions/sim_payload.yaml                       # validate a mission
+bonq-auto basemap --mission missions/sim_payload.yaml           # aerial image of the field -> data/maps/ (needs internet)
 bonq-auto sim missions/sim_payload.yaml --autostart             # fly it in the simulator
 bonq-auto sim missions/sim_payload.yaml                         # GUI: open http://localhost:8081, press Start
 python -m pytest                                                # unit tests + simulated flights
@@ -42,7 +44,9 @@ bonq-auto run missions/sim_waypoints.yaml --connect tcp:127.0.0.1:5760   # again
 ```
 
 Missions can be edited on the operator page (**Edit mission**: type or paste coordinates, see them on
-the map, saved and loaded only on the ground, previous file kept in `missions/.mission-backups/`).
+the map, saved and loaded only on the ground, previous file kept in `missions/.mission-backups/`). With an
+aerial image of the field in `data/maps/` (`bonq-auto basemap`, then copy it to the Pi) the map shows it
+underneath, and clicking the map in the editor adds a point.
 Missions only arm when Start is pressed on the operator page (token required). The RC transmitter
 (mode switch, emergency stop) always overrides: if the pilot moves the mode switch or the flight
 mode changes outside autonomy, it stops commanding. Copy a `missions/sim_*.yaml` for the real field:
@@ -50,7 +54,7 @@ replace every coordinate and set the measured `camera_pitch_deg`.
 
 ## Work in progress (as of 2026-11-06)
 
-Validated in the built-in simulator (`python -m pytest`, 145 tests) and in ArduPilot SITL (below);
+Validated in the built-in simulator (`python -m pytest`, 152 tests) and in ArduPilot SITL (below);
 not yet on hardware. Not yet done:
 
 - **Battery params are placeholders.** `params/bonq_fc.param` is set for a 6S 3500 mAh LiPo; the

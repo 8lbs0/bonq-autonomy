@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import secrets
 import signal
@@ -99,7 +100,7 @@ def _serve_and_run(auto, args, stop: threading.Event, until=None, actions=None):
         from .control import serve
 
         serve(auto, port=args.port, token=args.token, actions=actions,
-              mission_path=getattr(args, "mission_path", None))
+              mission_path=getattr(args, "mission_path", None), maps_dir=args.maps)
         # A one-off token is only usable if printed. A configured one (--token / $BONQ_TOKEN, the
         # service's /etc/default/bonq-autonomy) is not: stdout ends up in the journal, which more
         # people can read than the token file.
@@ -243,6 +244,37 @@ def cmd_sim(args):
         sim.close()
 
 
+def cmd_basemap(args):
+    from . import basemap
+
+    if args.bounds:
+        try:
+            s, w, n, e = (float(x) for x in args.bounds.split(","))
+        except ValueError:
+            sys.exit("--bounds is SOUTH,WEST,NORTH,EAST in decimal degrees")
+        bounds, name = (s, w, n, e), "field"
+    elif args.mission:
+        m = _load(args.mission)
+        pts = list(m.fence.polygon) + m.route() + (m.search_points() if m.needs_target and m.search.center else [])
+        pts += [m.sim.home] if m.sim.home else []
+        if not pts:
+            sys.exit("the mission has no fence or route to frame: use --bounds")
+        bounds, name = basemap.bbox_around(pts, args.margin), Path(args.mission).stem
+    else:
+        sys.exit("give --mission <file> or --bounds SOUTH,WEST,NORTH,EAST")
+    out = Path(args.out) if args.out else Path("data/maps") / name
+    print(f"asking {basemap.SOURCE} for {bounds[0]:.6f},{bounds[1]:.6f} .. {bounds[2]:.6f},{bounds[3]:.6f} ...", flush=True)
+    try:
+        info = basemap.fetch(bounds, out, args.resolution)
+    except (OSError, RuntimeError, ValueError) as e:
+        sys.exit(f"no imagery: {e}")
+    b = info["bounds"]
+    w_m = (b["east"] - b["west"]) * basemap.M_PER_DEG_LON * math.cos(math.radians((b["south"] + b["north"]) / 2))
+    print(f"saved {out.with_suffix('.jpg')} ({info['width']} x {info['height']} px, ~{w_m / info['width']:.2f} m/px) "
+          f"and {out.with_suffix('.json')}")
+    print(f"on the Pi it goes in ~/bonq-autonomy/data/maps/:  scp {out.with_suffix('.*')} lb@bonq.local:~/bonq-autonomy/data/maps/")
+
+
 def _centroid(poly):
     return sum(p[0] for p in poly) / len(poly), sum(p[1] for p in poly) / len(poly)
 
@@ -268,6 +300,8 @@ def main(argv=None):
     def run_args(p):
         p.add_argument("mission")
         p.add_argument("--port", type=int, default=8081, help="operator page port (0 = off)")
+        p.add_argument("--maps", default="data/maps",
+                       help="folder of aerial images from `bonq-auto basemap` (the page picks the one covering the mission)")
         p.add_argument("--token", default=os.environ.get("BONQ_TOKEN") or None,
                        help="require this X-Token on operator commands (default $BONQ_TOKEN; `run` makes one up if unset)")
 
@@ -295,6 +329,14 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--log-dir", default=None)
     p.set_defaults(fn=cmd_sim)
+
+    p = sub.add_parser("basemap", help="download aerial imagery for the operator page's map (before the trip)")
+    p.add_argument("--mission", help="frame this mission's fence, route and search area")
+    p.add_argument("--bounds", help="SOUTH,WEST,NORTH,EAST in decimal degrees, instead of --mission")
+    p.add_argument("--margin", type=float, default=100.0, help="metres added around the mission (default 100)")
+    p.add_argument("--resolution", type=float, default=0.3, help="metres per pixel to ask for (default 0.3, max 4000 px)")
+    p.add_argument("--out", help="output path without extension (default data/maps/<mission name>)")
+    p.set_defaults(fn=cmd_basemap)
 
     args = ap.parse_args(argv)
     args.fn(args)
