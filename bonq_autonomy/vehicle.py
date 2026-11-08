@@ -169,6 +169,10 @@ class Vehicle:
         """The FC is in a mode autonomy neither commanded nor was leaving."""
         return False
 
+    def switch_mode(self) -> str | None:
+        """The mode the transmitter's flight-mode switch selects now, if known."""
+        return None
+
     def set_mode(self, mode: str) -> bool: raise NotImplementedError
     def arm(self) -> bool: raise NotImplementedError
     def disarm(self) -> bool: raise NotImplementedError

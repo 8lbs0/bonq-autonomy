@@ -12,8 +12,9 @@
 #   BATT_CAPACITY 4500, BATT_LOW_MAH 1350, BATT_CRT_MAH 675, BATT_ARM_VOLT 23.4,
 #   BATT_LOW_VOLT 19.2, BATT_CRT_VOLT 18.0, MOT_BAT_VOLT_MIN 18.0, MOT_BAT_CURR_MAX 45
 # Also match failsafe.cells / min_cell_v / preflight_min_cell_v in the mission file.
-# BENCH-CALIBRATE: BATT_VOLT_MULT, BATT_AMP_PERVLT, INS_HNTCH_FREQ, GRIP_RELEASE / GRIP_GRAB / GRIP_NEUTRAL.
-# TRANSMITTER-DEPENDENT: FLTMODE_CH / FLTMODE1..6 and RC7_OPTION below - check on the bench, props off.
+# BENCH-CALIBRATE: BATT_VOLT_MULT, BATT_AMP_PERVLT, INS_HNTCH_FREQ, GRIP_RELEASE / GRIP_GRAB / GRIP_NEUTRAL
+# (the GRIP_* values below are the release's known 1100 closed / 1900 open - confirm the direction).
+# TRANSMITTER-DEPENDENT: FLTMODE_CH (6) / FLTMODE1..6 and RC7_OPTION below - check on the bench, props off.
 #
 # --- frame / motors / ESC (MicoAir 70A AM32 4-in-1, DShot600, bidirectional for the notch)
 FRAME_CLASS,1
@@ -44,9 +45,11 @@ SERIAL4_BAUD,57
 # SERIAL5: TF-Luna LiDAR (serial / UART mode, 115200)
 SERIAL5_PROTOCOL,9
 SERIAL5_BAUD,115
-# SERIAL6: ELRS receiver (CRSF). SERIAL7: DisplayPort
+# SERIAL6: ELRS receiver (CRSF). SERIAL7: MSP DisplayPort to the digital VTX (42 = DisplayPort,
+# 16 would be ESC telemetry), OSD_TYPE 5 = MSP DisplayPort
 SERIAL6_PROTOCOL,23
-SERIAL7_PROTOCOL,16
+SERIAL7_PROTOCOL,42
+OSD_TYPE,5
 RSSI_TYPE,3
 #
 # --- rangefinder: TF-Luna on a UART is "Benewake-Serial" (20). 27 is the TF03, a different sensor.
@@ -76,16 +79,23 @@ MOT_BAT_VOLT_MIN,19.8
 MOT_BAT_CURR_MAX,90
 #
 # --- payload release: servo gripper on output 9, driven by autonomy with MAV_CMD_DO_GRIPPER
-# (mission payload.method: gripper). GRIP_GRAB / GRIP_RELEASE are the closed / open PWMs - set on the bench.
+# (mission payload.method: gripper). GRIP_GRAB / GRIP_RELEASE are the closed / open PWMs. ArduPilot's
+# defaults (GRAB 1900, RELEASE 1100) are BACKWARDS for this release - which closes at 1100 and opens at
+# 1900 - and would drop the payload on the ground at preflight's GRAB. NEUTRAL (the boot position) = closed.
 GRIP_ENABLE,1
 GRIP_TYPE,1
 SERVO9_FUNCTION,28
+GRIP_GRAB,1100
+GRIP_RELEASE,1900
+GRIP_NEUTRAL,1100
 #
 # --- RC: ELRS at 420 kbaud (RC_OPTIONS bit 13) on top of the default 32
 RC_OPTIONS,8224
 # Flight-mode switch: any flip hands the aircraft to the pilot (autonomy watches this channel and
 # yields at once). 3-position switch: low = LOITER, middle = ALT_HOLD, high = LAND.
-FLTMODE_CH,5
+# Not channel 5: ELRS sends AUX1 (ch5) as a 2-position switch in its standard Hybrid / Wide modes (and
+# uses it as its arm channel), so the middle position could never be reached. Channel 6 carries 3+ positions.
+FLTMODE_CH,6
 FLTMODE1,5
 FLTMODE2,5
 FLTMODE3,2

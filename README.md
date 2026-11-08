@@ -47,16 +47,17 @@ replace every coordinate and set the measured `camera_pitch_deg`.
 
 ## Work in progress (as of 2026-11-06)
 
-Validated in the built-in simulator only (`python -m pytest`, 92 tests). Not yet done:
+Validated in the built-in simulator only (`python -m pytest`, 97 tests). Not yet done:
 
 - **Battery params are placeholders.** `params/bonq_fc.param` is set for a 6S 3500 mAh LiPo; the
   PACK-DEPENDENT values (top of the file) and `failsafe.cells` / `min_cell_v` /
   `preflight_min_cell_v` in the mission must be set once the flight pack is chosen.
 - **Not run on real ArduPilot yet:** the new params in SITL, `DO_GRIPPER`, mode-switch watching
-  (`RC_CHANNELS` / `FLTMODE_CH`), takeoff-without-ACK, restart-in-flight recovery. Do bring-up
+  (`RC_CHANNELS` / `FLTMODE_CH`), takeoff-without-ACK, restart-in-flight recovery (`data/autonomy_flying` marker). Do bring-up
   steps 2-3 in `AUTONOMY.md` (SITL, then props-off bench) before flying.
 - **Transmitter-dependent:** `FLTMODE_CH` / `FLTMODE1..6` and `RC7_OPTION` (E-stop) assume a
-  3-position switch on channel 5 and the E-stop on channel 7 - check on the bench.
+  3-position switch on channel 6 (ELRS sends channel 5 as 2-position only) and the E-stop on
+  channel 7 - check on the bench.
 - **Team decisions pending:** Pi Wi-Fi in flight (the operator page needs it; the ICD says off),
   mavlink-router vs direct serial, an RC arm switch (REQ-15), the measured `camera_pitch_deg`.
 - **Not built:** lens-distortion correction (needs a calibration of the real camera), a lawnmower

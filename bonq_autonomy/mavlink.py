@@ -276,6 +276,9 @@ class MavVehicle(Vehicle):
             ev, self._mode_events = self._mode_events, []
         return ev
 
+    def switch_mode(self) -> str | None:
+        return self.fltmodes.get(self._switch_pos) if self._switch_pos is not None else None
+
     def mode_is_foreign(self) -> bool:
         mode = self.tel.mode
         return bool(self.commanded_mode and mode and mode != self.commanded_mode

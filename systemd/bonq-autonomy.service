@@ -16,8 +16,9 @@ ExecStart=@REPO@/.venv/bin/bonq-auto run @MISSION@ --connect /dev/ttyAMA0 --baud
 # Stopping the service in flight commands RTL (LAND mid-descent) before exiting (see cli.cmd_run).
 KillSignal=SIGINT
 TimeoutStopSec=15
-# Always come back, even after a clean exit: a restarted instance that finds the aircraft flying in
-# GUIDED / AUTO takes it to FAILSAFE (RTL) instead of leaving it holding a stale target.
+# Always come back, even after a clean exit: a restarted instance that finds its own flight (the
+# data/autonomy_flying marker) in GUIDED / AUTO takes it to FAILSAFE (RTL) instead of leaving it
+# holding a stale target. Flights a ground station started are watched, never taken over.
 Restart=always
 RestartSec=2
 

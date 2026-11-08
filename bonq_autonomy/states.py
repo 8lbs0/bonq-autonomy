@@ -12,8 +12,10 @@ loss, its geofence, EKF) stay armed underneath; if the FC changes mode on its ow
 from the transmitter, we notice and stop commanding (PILOT_OVERRIDE).
 
 If autonomy starts (or restarts, e.g. after a crash) while the aircraft is already flying, IDLE does
-not sit there: an aircraft in GUIDED / AUTO has nobody steering it and goes to FAILSAFE; in any other
-mode the pilot or the FC has it, and we watch (PILOT_OVERRIDE) until it lands.
+not sit there. If the run marker says the flight is ours (an earlier instance started it) and the
+aircraft is in GUIDED / AUTO, nobody is steering it: FAILSAFE. Otherwise - another mode, or a flight
+a ground station is running - the pilot, the GCS or the FC has it, and we watch (PILOT_OVERRIDE)
+until it lands.
 """
 
 from __future__ import annotations
@@ -62,13 +64,17 @@ def payload_command(ctx: Context, release: bool) -> bool:
 
 def flying_unattended(ctx: Context) -> Transition | None:
     """For the ground states: the aircraft is in the air although we think we are not flying it
-    (autonomy restarted mid-flight, or a pilot took off by hand)."""
+    (autonomy restarted mid-flight, a pilot took off by hand, or a ground station is flying it).
+    Only a flight autonomy itself started (the run marker) is taken back: GUIDED / AUTO from a GCS
+    is somebody's mission too."""
     t = ctx.vehicle.tel
     if not t.flying():
+        if not t.armed and t.t_heartbeat > 0:   # down and disarmed: whatever we flew is over
+            ctx.marker.clear()
         return None
-    if t.mode in ("GUIDED", "AUTO"):
+    if t.mode in ("GUIDED", "AUTO") and ctx.marker:
         return Transition("FAILSAFE", f"aircraft flying in {t.mode} with nothing steering it (autonomy restarted?)")
-    return Transition("PILOT_OVERRIDE", f"aircraft flying in {t.mode or '?'} under pilot / FC control",
+    return Transition("PILOT_OVERRIDE", f"aircraft flying in {t.mode or '?'} under pilot / GCS / FC control",
                       {"mode": t.mode})
 
 
@@ -195,6 +201,7 @@ class Preflight(State):
     def enter(self, ctx, **_):
         m, v = ctx.mission, ctx.vehicle
         self.checks = {}
+        ctx.marker.set()   # from here on the flight is ours (cleared on the ground, disarmed, in IDLE / DONE)
         keep = {k: ctx.data[k] for k in ("last_error",) if k in ctx.data}
         ctx.data.clear()
         ctx.data.update(keep)
@@ -612,8 +619,10 @@ class Land(State):
 class Failsafe(State):
     """Hand the aircraft to an ArduPilot recovery mode (RTL or LAND) and stop steering.
 
-    The mode is commanded until the FC acknowledges it, then never again: if the FC or the pilot
-    later picks something else (e.g. the FC's own battery failsafe chooses LAND), that wins.
+    The mode is commanded until the FC acknowledges it, then never again. If the pilot or the FC
+    picks something else - before or after that ACK (e.g. the pilot flips the switch while the link
+    is down, or the FC's own battery failsafe chooses LAND) - the override guard hands over to
+    PILOT_OVERRIDE, so a retry never overwrites the pilot.
     If the FC explicitly refuses RTL (no home, no position), LAND is tried instead - an unanswered
     command (link down) is just retried."""
     name, airborne = "FAILSAFE", False
@@ -646,17 +655,31 @@ class Failsafe(State):
 
 class PilotOverride(State):
     """Someone else changed the flight mode (pilot on the transmitter, or an FC failsafe).
-    Autonomy sends nothing until the aircraft is on the ground."""
+    Autonomy sends nothing until the aircraft is on the ground - except to give the pilot's (or the
+    FC's) mode back when one of our own mode commands landed on top of it. That can show up a moment
+    after the hand-over (a FAILSAFE retry acknowledged just after the switch flip), so it is watched
+    for RESTORE_WINDOW_S, and done at most once."""
     name, airborne = "PILOT_OVERRIDE", False
+    RESTORE_WINDOW_S = 6.0
 
-    def enter(self, ctx, mode="", restore=False, **_):
+    def enter(self, ctx, mode="", restore=False, ours=None, **_):
         self.mode = mode
-        v = ctx.vehicle
-        if restore and mode and v.tel.mode != mode and v.tel.mode == v.commanded_mode:
-            # One of our mode commands landed on top of the pilot's (or the FC's) choice: give it back.
-            ok = v.set_mode(mode)
-            ctx.log("override", restored=mode, ok=ok)
+        self.switch0 = ctx.vehicle.switch_mode()
+        self.ours = ours or ctx.vehicle.commanded_mode
+        self.restore = bool(restore and mode and self.ours and self.ours != mode)
+        self._try_restore(ctx)
         return None
+
+    def _try_restore(self, ctx):
+        v = ctx.vehicle
+        if not self.restore or v.tel.mode != self.ours:
+            return
+        if v.switch_mode() != self.switch0:
+            self.restore = False        # the pilot has moved the switch since: whatever it says now wins
+            return
+        self.restore = False
+        ok = v.set_mode(self.mode)
+        ctx.log("override", restored=self.mode, over=self.ours, ok=ok)
 
     def status(self, ctx):
         return {"mode": self.mode}
@@ -664,6 +687,8 @@ class PilotOverride(State):
     def tick(self, ctx):
         if not ctx.vehicle.tel.armed:
             return Transition("DONE", "landed under pilot / FC control")
+        if self.restore and self.elapsed(ctx) <= self.RESTORE_WINDOW_S:
+            self._try_restore(ctx)
         return None
 
 

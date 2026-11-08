@@ -99,7 +99,15 @@ def _serve_and_run(auto, args, stop: threading.Event, until=None, actions=None):
         from .control import serve
 
         serve(auto, port=args.port, token=args.token, actions=actions)
-        q = f"?token={args.token}" if args.token else ""
+        # A one-off token is only usable if printed. A configured one (--token / $BONQ_TOKEN, the
+        # service's /etc/default/bonq-autonomy) is not: stdout ends up in the journal, which more
+        # people can read than the token file.
+        if not args.token:
+            q = ""
+        elif getattr(args, "token_generated", False):
+            q = f"?token={args.token}"
+        else:
+            q = "?token=<BONQ_TOKEN>"
         print(f"operator page: http://localhost:{args.port}/{q}  "
               f"(other machines: http://{socket.gethostname()}.local:{args.port}/{q})", flush=True)
     auto.run(stop, until=until)
@@ -116,6 +124,7 @@ def cmd_run(args):
     if args.port and not args.token:
         # Start arms and takes off: on the real aircraft the page is never open to anyone on the network.
         args.token = secrets.token_urlsafe(9)
+        args.token_generated = True
         print("no --token / $BONQ_TOKEN given: using a one-off token for this run", flush=True)
     log = Path(args.log_dir) / f"flight_{datetime.now():%Y%m%d_%H%M%S}.jsonl"
     v = MavVehicle(args.connect, baud=args.baud)
@@ -130,7 +139,7 @@ def cmd_run(args):
         print(f"simulated camera: target {target}, decoys {len(m.sim.decoys)}", flush=True)
     else:
         vision = UdpVision(port=args.vision_port) if m.needs_target else None
-    auto = Autonomy(v, vision, m, log_path=log, echo=_printer(time.monotonic()))
+    auto = Autonomy(v, vision, m, log_path=log, echo=_printer(time.monotonic()), run_marker=args.run_marker)
     v.log = auto.event
     print(f"logging to {log}", flush=True)
 
@@ -267,6 +276,9 @@ def main(argv=None):
     p.add_argument("--sim-vision", action="store_true",
                    help="simulated camera instead of bonq-vision (for ArduPilot SITL): target from the mission's sim: section")
     p.add_argument("--log-dir", default="data/flights")
+    p.add_argument("--run-marker", default="data/autonomy_flying",
+                   help="file that marks a flight as autonomy's own, so a restarted instance takes it back "
+                        "to a failsafe (and leaves flights a ground station is running alone)")
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("sim", help="fly a mission against the built-in simulator")

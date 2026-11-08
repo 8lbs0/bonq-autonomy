@@ -262,6 +262,22 @@ def test_target_missions_need_a_measured_camera_pitch():
     assert any("camera_pitch_deg is not set" in p for p in mission.from_dict(d).problems())
     assert mission.from_dict({**d, "camera_pitch_deg": 90}).problems() == []
     assert mission.from_dict(_base()).problems() == []      # waypoints: not needed
+    # 0 = forward camera: the approach divided by tan(0); a few degrees put the stand-off 100s of m out
+    for pitch in (0, 5, 19.9):
+        assert any("too shallow" in p for p in mission.from_dict({**d, "camera_pitch_deg": pitch}).problems())
+    assert mission.from_dict({**d, "camera_pitch_deg": 20}).problems() == []
+
+
+def test_servo_keys_without_servo_method_are_refused():
+    """An old-template mission (servo / release_pwm / hold_pwm, no method) must not silently become a
+    DO_GRIPPER mission."""
+    d = _base(kind="payload", camera_pitch_deg=45, search={"center": list(geo.offset(*HOME, 50, 50))})
+    with pytest.raises(ValueError, match="only apply to method: servo.*not set"):
+        mission.from_dict({**d, "payload": {"servo": 9, "release_pwm": 1900, "hold_pwm": 1100}})
+    with pytest.raises(ValueError, match="method is 'gripper'"):
+        mission.from_dict({**d, "payload": {"method": "gripper", "servo": 10}})
+    assert mission.from_dict({**d, "payload": {"method": "servo", "servo": 10}}).payload.servo == 10
+    assert mission.from_dict({**d, "payload": {"method": "gripper"}}).problems() == []
 
 
 def test_waypoints_mission_ignores_unused_target_altitudes():

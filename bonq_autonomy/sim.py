@@ -68,7 +68,7 @@ class SimVehicle:
         self.params = {"FENCE_ENABLE": 0.0, "FENCE_TYPE": 7.0, "FENCE_ALT_MAX": 100.0, "FENCE_ACTION": 1.0,
                        "RTL_ALT": 1500.0, "WPNAV_SPEED": speed_ms * 100,
                        "GRIP_ENABLE": 1.0, "SERVO9_FUNCTION": 28.0,      # payload release = gripper, as on the FC
-                       "FLTMODE_CH": 5.0,
+                       "FLTMODE_CH": 6.0,
                        **{f"FLTMODE{i + 1}": float(MODES[m]) for i, m in enumerate(FLTMODES)}}
         self.servo: dict[int, int] = {}
         self.servo_log: list[tuple[float, int, int, float, float]] = []  # (t, ch, pwm, lat, lon)
