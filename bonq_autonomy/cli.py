@@ -67,6 +67,15 @@ def cmd_check(args):
     print("OK")
 
 
+def _new_since(items: list, last) -> list:
+    """Entries of a bounded deque (as a list) that came after `last`, found by identity: each
+    STATUSTEXT is its own tuple. A count or index stops working once the deque is full (audit R6)."""
+    for i in range(len(items) - 1, -1, -1):
+        if items[i] is last:
+            return items[i + 1:]
+    return items   # first call, or `last` already rolled off: everything still held is new
+
+
 def cmd_mav(args):
     from .mavlink import MavVehicle
 
@@ -75,14 +84,14 @@ def cmd_mav(args):
     if not v.wait_connected(args.wait):
         sys.exit("no heartbeat: check wiring (Pi TX->FC RX, RX->TX, GND), SERIALn_PROTOCOL=2 and the baud rate")
     print(f"connected to sys {v.target_system} comp {v.target_component}")
-    seen = 0
+    last = None
     t_end = time.monotonic() + args.seconds if args.seconds else float("inf")
     try:
         while time.monotonic() < t_end:
             t, now = v.tel, time.monotonic()
-            for ts, sev, text in list(t.statustext)[seen:]:
+            for ts, sev, text in (new := _new_since(list(t.statustext), last)):
                 print(f"  FC: {text}")
-            seen = len(t.statustext)
+            last = new[-1] if new else last
             agl = t.agl(now)
             print(f"{t.mode or '?':<9} {'ARMED' if t.armed else 'disarmed':<8} fix {t.gps_fix} sats {t.sats:<2} "
                   f"pos {t.lat if t.lat is None else f'{t.lat:.6f},{t.lon:.6f}'} alt {t.alt_rel} "
@@ -115,10 +124,24 @@ def _serve_and_run(auto, args, stop: threading.Event, until=None, actions=None):
     auto.run(stop, until=until)
 
 
+def _vision_for_run(m, args, v):
+    """The detection source for `run`. The UDP receiver is created whatever the start-up mission is:
+    the operator page can change a waypoints mission to payload / strike, and nothing can create the
+    receiver after start-up (audit R1). Listening costs nothing when no mission uses it."""
+    from .vision import UdpVision
+
+    if m.needs_target and args.sim_vision:
+        from .sim import SimVision, TelemetryTruth
+
+        target = m.sim.target or m.search.center
+        print(f"simulated camera: target {target}, decoys {len(m.sim.decoys)}", flush=True)
+        return SimVision(TelemetryTruth(v), target, cam_pitch_deg=m.camera_pitch_deg, decoys=list(m.sim.decoys))
+    return UdpVision(port=args.vision_port)
+
+
 def cmd_run(args):
     from .autonomy import Autonomy
     from .mavlink import MavVehicle
-    from .vision import UdpVision
 
     m = _load(args.mission)
     if m.problems():
@@ -133,14 +156,7 @@ def cmd_run(args):
     print(f"waiting for the FC on {args.connect} ...", flush=True)
     if not v.wait_connected(args.wait):
         sys.exit("no heartbeat from the FC")
-    if m.needs_target and args.sim_vision:
-        from .sim import SimVision, TelemetryTruth
-
-        target = m.sim.target or m.search.center
-        vision = SimVision(TelemetryTruth(v), target, cam_pitch_deg=m.camera_pitch_deg, decoys=list(m.sim.decoys))
-        print(f"simulated camera: target {target}, decoys {len(m.sim.decoys)}", flush=True)
-    else:
-        vision = UdpVision(port=args.vision_port) if m.needs_target else None
+    vision = _vision_for_run(m, args, v)
     auto = Autonomy(v, vision, m, log_path=log, echo=_printer(time.monotonic()), run_marker=args.run_marker)
     args.mission_path = str(Path(args.mission).resolve())   # the operator page's mission editor saves here
     v.log = auto.event

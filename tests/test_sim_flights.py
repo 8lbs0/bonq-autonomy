@@ -112,6 +112,22 @@ def _wait_auto_confirmed(f):
     assert f.wait(lambda x: x.v.tel.mode == "AUTO", 5)
 
 
+def test_failed_log_writes_do_not_stop_the_flight(flight):
+    """Audit R2: the SD card filling up mid-flight used to kill the tick loop and the MAVLink reader."""
+    class Broken:
+        def write(self, s):
+            raise OSError(28, "No space left on device")
+
+    f = flight(_mission("waypoints"))
+    f.start()
+    f.wait_state("NAV_WAYPOINTS", 30)
+    f.auto._log = Broken()
+    f.wait_state("DONE", 90)
+    assert f.auto.sm.reason == "landed"
+    assert f.auto.log_errors > 0
+    assert f.thread.is_alive() and all(t.is_alive() for t in f.v._threads)
+
+
 def test_waypoint_course(flight):
     f = flight(_mission("waypoints"))
     f.start()

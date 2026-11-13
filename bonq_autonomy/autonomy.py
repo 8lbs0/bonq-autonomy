@@ -26,10 +26,15 @@ class Autonomy:
         self.echo = echo
         self.events: deque = deque(maxlen=100)
         self._log = None
-        if log_path:
-            Path(log_path).parent.mkdir(parents=True, exist_ok=True)
-            self._log = open(log_path, "a", buffering=1)
+        self.log_errors = 0                        # failed flight-log writes (SD card full / read-only)
         self._lock = threading.Lock()
+        log_problem = None
+        if log_path:
+            try:
+                Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+                self._log = open(log_path, "a", buffering=1)
+            except OSError as e:   # fly without a log rather than not at all (audit R2)
+                log_problem = f"flight log {log_path} can't be opened, running without it: {e!r}"
         self._pending: deque = deque()
         self.ctx = Context(vehicle, vision, mission, log=self.event, marker=RunMarker(run_marker, log=self.event))
         self.sm = StateMachine(all_states(), "IDLE", self.ctx, guards.ALL, on_transition=self._on_transition)
@@ -44,16 +49,36 @@ class Autonomy:
         self._next_snapshot = 0.0
         self._running = False
         self._mission_swap = None                  # (mission, done Event, result dict) from the editor
+        if log_problem:
+            self.event("error", error=log_problem)
 
     # ---- logging -----------------------------------------------------------------------------
 
     def event(self, kind: str, **fields):
+        """Record an event. Never raises: it is called from the tick loop's and the MAVLink reader's
+        own error handlers, so a failing write here would stop both (audit R2)."""
         rec = {"t": round(time.time(), 3), "kind": kind, "state": self.sm.name if hasattr(self, "sm") else "", **fields}
         self.events.append(rec)
         if self._log:
-            self._log.write(json.dumps(rec, default=str) + "\n")
-        if self.echo and kind != "telemetry":
-            self.echo(rec)
+            try:
+                self._log.write(json.dumps(rec, default=str) + "\n")
+            except (OSError, ValueError) as e:
+                # Keep trying on later events (space may be freed), but only report the first failure.
+                self.log_errors += 1
+                if self.log_errors == 1:
+                    err = {"t": rec["t"], "kind": "error", "state": rec["state"],
+                           "error": f"flight log write failed, continuing without it: {e!r}"}
+                    self.events.append(err)
+                    self._echo(err)
+        if kind != "telemetry":
+            self._echo(rec)
+
+    def _echo(self, rec: dict):
+        if self.echo:
+            try:
+                self.echo(rec)
+            except Exception:  # noqa: BLE001 - stdout gone (closed pipe): the flight goes on
+                pass
 
     def _on_transition(self, prev: str, tr: Transition):
         self.event("transition", **{"from": prev, "to": tr.to, "reason": tr.reason})
@@ -170,10 +195,11 @@ class Autonomy:
             "mission": self.mission.summary(),
             "target": self.ctx.data.get("target"),
             "result": {k: self.ctx.data[k] for k in ("payload", "strike", "last_error") if k in self.ctx.data},
-            "vision_used": self.vision is not None,
+            "vision_used": self.vision is not None and self.mission.needs_target,
+            "log_errors": self.log_errors,
             "vision_age_s": round(vision_age(self.vision, now), 2) if self.vision else None,
             "telemetry": {k: v for k, v in t.as_dict().items() if k not in ("t_heartbeat", "t_position", "t_rangefinder")}
-                         | {"link_age_s": round(now - t.t_heartbeat, 1)},
+                         | {"link_age_s": round(now - t.t_heartbeat, 1), "agl": t.agl(now)},
             "history": list(self.sm.history)[-15:],
             "geometry": mapview.geometry(self),
             "map": mapview.live(self),

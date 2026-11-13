@@ -272,14 +272,14 @@ function panel() {
   $('banner').style.borderLeftColor = CLS[S.state] || '#3ecf8e';
   rows($('tel'), [
     ['Mode', `${t.mode || '?'} ${t.armed ? '<span class="warn">ARMED</span>' : '<span>disarmed</span>'}`],
-    ['Altitude (home) / AGL', `${fmt(t.alt_rel)} m / ${fmt(t.rangefinder_m)} m`],
+    ['Altitude (home) / AGL', `${fmt(t.alt_rel)} m / ${fmt(t.agl)} m`],
     ['Ground speed / heading', `${fmt(gs)} m/s / ${fmt(((t.yaw || 0) / rad + 360) % 360, 0)}°`],
     ['Battery', t.battery_pct == null ? '-' : t.battery_pct + ' %', t.battery_pct != null && t.battery_pct < 30 ? 'bad' : ''],
     ['GPS', `fix ${t.gps_fix}, ${t.sats} sats`, t.gps_fix >= 3 ? 'ok' : 'bad'],
     ['FC link', t.link_age_s + ' s', t.link_age_s < 2 ? 'ok' : 'bad'],
     ['Battery voltage', t.voltage == null ? '-' : t.voltage.toFixed(2) + ' V'],
     ['Vision', !S.vision_used ? 'not used' : (S.vision_age_s == null ? 'no frames yet' : S.vision_age_s + ' s'), !S.vision_used || (S.vision_age_s != null && S.vision_age_s < 1) ? 'ok' : 'bad'],
-  ]);
+  ].concat(S.log_errors ? [['Flight log', `${S.log_errors} writes failed (SD card full / read-only?)`, 'bad']] : []));
   const d = S.detail || {}, list = [];
   if (d.checks) Object.entries(d.checks).forEach(([k, v]) => list.push([k.replace(/_/g, ' '), v ? '✓' : '✗', v ? 'ok' : 'bad']));
   else Object.entries(d).forEach(([k, v]) => list.push([k.replace(/_/g, ' '), Array.isArray(v) ? v.map(x => fmt(x, 6)).join(', ') : fmt(v, 2)]));
