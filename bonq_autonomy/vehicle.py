@@ -46,6 +46,10 @@ class Telemetry:
     home: tuple[float, float, float] | None = None
     landed_state: int = 0                 # MAV_LANDED_STATE: 0 unknown, 1 on ground, 2 in air, 3 takeoff, 4 landing
     ekf_ok: bool | None = None
+    # When each of these last arrived (0 = never): PREFLIGHT checks the telemetry it depends on (audit P4)
+    t_attitude: float = 0.0
+    t_ekf: float = 0.0
+    t_rc: float = 0.0                     # RC_CHANNELS with a valid reading on the flight-mode channel
     mission_current: int = -1
     mission_reached: int = -1
     statustext: deque = field(default_factory=lambda: deque(maxlen=20))
@@ -172,6 +176,11 @@ class Vehicle:
     def switch_mode(self) -> str | None:
         """The mode the transmitter's flight-mode switch selects now, if known."""
         return None
+
+    def read_mode_switch(self) -> bool:
+        """(Re-)learn which RC channel is the flight-mode switch and what each position selects.
+        True if the FC answered."""
+        return False
 
     def set_mode(self, mode: str, timeout: float = 1.5, retries: int = 2) -> bool: raise NotImplementedError
     def arm(self) -> bool: raise NotImplementedError

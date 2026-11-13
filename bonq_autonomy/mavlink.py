@@ -85,6 +85,7 @@ class MavVehicle(Vehicle):
         self._tx_lock = threading.Lock()
         self._last_raw_fix = None
         self._t_streams = 0.0
+        self.streams_unacked: list[str] = []
         self._stop = threading.Event()
         self._threads = [threading.Thread(target=self._rx_loop, daemon=True, name="mav-rx"),
                          threading.Thread(target=self._hb_loop, daemon=True, name="mav-hb")]
@@ -106,28 +107,43 @@ class MavVehicle(Vehicle):
             time.sleep(0.05)
         self.request_streams()
         self.request_home()
-        threading.Thread(target=self._read_mode_switch, daemon=True, name="mav-fltmode").start()
+        threading.Thread(target=self.read_mode_switch, daemon=True, name="mav-fltmode").start()
         return True
 
-    def _read_mode_switch(self):
-        """Learn which RC channel is the flight-mode switch and what each position selects."""
+    def read_mode_switch(self) -> bool:
+        """Learn which RC channel is the flight-mode switch and what each position selects. Run at
+        connect and again in PREFLIGHT, so FLTMODEn changed on a bench session with autonomy already
+        running is picked up before the next flight (audit P1)."""
         ch = self.get_param("FLTMODE_CH")
         if not ch or not 1 <= int(ch) <= 18:
             self.log("mavlink", mode_switch="FLTMODE_CH not readable: switch moves won't be seen")
-            return
+            return False
         names = mavutil.mode_mapping_bynumber(self.mav_type) or {}
         modes = {}
         for i in range(6):
             v = self.get_param(f"FLTMODE{i + 1}")
-            if v is not None:
-                modes[i] = names.get(int(v), str(int(v)))
+            if v is None:
+                self.log("mavlink", mode_switch=f"FLTMODE{i + 1} not readable")
+                return False
+            modes[i] = names.get(int(v), str(int(v)))
+        if int(ch) != self.fltmode_ch:
+            self._switch_pos = self._switch_pending = None     # a different channel: start over
         self.fltmodes, self.fltmode_ch = modes, int(ch)
+        return True
 
-    def request_streams(self):
+    def request_streams(self, names=None):
+        """SET_MESSAGE_INTERVAL for each stream (all of them, or `names`). The ones the FC did not
+        acknowledge are kept in streams_unacked and asked for again from the heartbeat loop."""
         self._t_streams = time.monotonic()
-        for name, hz in self.STREAMS_HZ.items():
+        missing = []
+        for name in names or self.STREAMS_HZ:
             msg_id = getattr(ml, f"MAVLINK_MSG_ID_{name}")
-            self.command(ml.MAV_CMD_SET_MESSAGE_INTERVAL, msg_id, 1e6 / hz, timeout=0.5, retries=1)
+            if not self.command(ml.MAV_CMD_SET_MESSAGE_INTERVAL, msg_id, 1e6 / self.STREAMS_HZ[name],
+                                timeout=0.5, retries=1):
+                missing.append(name)
+        self.streams_unacked = missing
+        if missing:
+            self.log("mavlink", streams_unacked=missing)
 
     def close(self):
         self._stop.set()
@@ -185,6 +201,7 @@ class MavVehicle(Vehicle):
             self.poses.add_position(now, tel.lat, tel.lon, tel.alt_rel)
         elif t == "ATTITUDE":
             tel.roll, tel.pitch, tel.yaw = m.roll, m.pitch, m.yaw
+            tel.t_attitude = now
             self.poses.add_attitude(now, m.roll, m.pitch, m.yaw)
         elif t == "GPS_RAW_INT":
             self._handle_gps(m, now)
@@ -205,6 +222,7 @@ class MavVehicle(Vehicle):
         elif t == "EKF_STATUS_REPORT":
             f = m.flags
             tel.ekf_ok = bool(f & EKF_ATTITUDE and f & EKF_POS_HORIZ_ABS and not f & (EKF_UNINITIALIZED | EKF_GPS_GLITCHING))
+            tel.t_ekf = now
         elif t == "MISSION_CURRENT":
             tel.mission_current = m.seq
         elif t == "MISSION_ITEM_REACHED":
@@ -258,6 +276,7 @@ class MavVehicle(Vehicle):
         pwm = getattr(m, f"chan{ch}_raw", 0)
         if not 800 <= pwm <= 2200:      # 0 / 65535: channel not present or no RC
             return
+        self.tel.t_rc = now
         pos = mode_switch_position(pwm)
         if self._switch_pos is None or pos == self._switch_pos:
             self._switch_pos, self._switch_pending = pos, None
@@ -312,17 +331,24 @@ class MavVehicle(Vehicle):
             # forgotten our SET_MESSAGE_INTERVAL requests: telemetry silently freezes. Ask again -
             # on its own thread, so our heartbeat keeps going during the (slow) requests.
             now = time.monotonic()
-            if (self._t_streams and self.connected and now - self.tel.t_position > 2.0
-                    and now - self._t_streams > 5.0 and not self._rerequesting.is_set()):
-                self.log("mavlink", telemetry="stale, re-requesting streams")
+            if (self._t_streams and self.connected and now - self._t_streams > 5.0
+                    and not self._rerequesting.is_set()):
+                if now - self.tel.t_position > 2.0:
+                    self.log("mavlink", telemetry="stale, re-requesting streams")
+                    names, home = None, True
+                elif self.streams_unacked:   # some requests went unanswered (audit P4)
+                    names, home = list(self.streams_unacked), False
+                else:
+                    continue
                 self._rerequesting.set()
                 self._t_streams = now
-                threading.Thread(target=self._rerequest, daemon=True, name="mav-streams").start()
+                threading.Thread(target=self._rerequest, args=(names, home), daemon=True, name="mav-streams").start()
 
-    def _rerequest(self):
+    def _rerequest(self, names=None, home=True):
         try:
-            self.request_streams()
-            self.request_home()
+            self.request_streams(names)
+            if home:
+                self.request_home()
         finally:
             self._rerequesting.clear()
 

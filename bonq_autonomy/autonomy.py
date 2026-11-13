@@ -198,7 +198,7 @@ class Autonomy:
             "vision_used": self.vision is not None and self.mission.needs_target,
             "log_errors": self.log_errors,
             "vision_age_s": round(vision_age(self.vision, now), 2) if self.vision else None,
-            "telemetry": {k: v for k, v in t.as_dict().items() if k not in ("t_heartbeat", "t_position", "t_rangefinder")}
+            "telemetry": {k: v for k, v in t.as_dict().items() if not k.startswith("t_")}
                          | {"link_age_s": round(now - t.t_heartbeat, 1), "agl": t.agl(now)},
             "history": list(self.sm.history)[-15:],
             "geometry": mapview.geometry(self),

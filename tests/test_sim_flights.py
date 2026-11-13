@@ -9,6 +9,7 @@ import time
 import pytest
 
 from bonq_autonomy import geo, mission
+from bonq_autonomy import sim as sim_mod
 from bonq_autonomy.autonomy import Autonomy
 from bonq_autonomy.mavlink import MavVehicle, ml
 from bonq_autonomy.sim import SimVehicle, SimVision
@@ -206,6 +207,69 @@ def test_pilot_switch_overwritten_by_our_command_is_given_back(flight):
     f.wait_state("PILOT_OVERRIDE", 5)
     assert "flight-mode switch" in f.auto.sm.reason
     assert f.wait(lambda x: x.sim.truth()["mode"] == "ALT_HOLD", 5)
+
+
+def test_plain_switch_flip_sends_no_mode_command(flight):
+    """Audit P1: on a plain flip (nothing of ours overwrote it) PILOT_OVERRIDE sends nothing. The
+    restore used to fire on the pre-hand-over heartbeat every time."""
+    f = flight(_mission("waypoints"))
+    assert f.wait(lambda x: x.v.fltmode_ch == 6, 5)
+    f.start()
+    _wait_auto_confirmed(f)
+    f.sim.pilot_set_mode("ALT_HOLD")
+    f.wait_state("PILOT_OVERRIDE", 5)
+    time.sleep(2.5)
+    assert f.sim.truth()["mode"] == "ALT_HOLD"
+    assert not [e for e in f.auto.events if e["kind"] == "override"]
+
+
+def test_stale_switch_mapping_never_overrides_the_pilot(flight):
+    """Audit P1: FLTMODE3 changed on the FC after autonomy read the mapping (a bench session with the
+    Pi running). The pilot's switch now selects STABILIZE where autonomy thinks ALT_HOLD: autonomy must
+    hand over and leave STABILIZE alone, not command ALT_HOLD on top of it."""
+    f = flight(_mission("waypoints"))
+    f.start()
+    _wait_auto_confirmed(f)
+    assert f.v.fltmodes[2] == "ALT_HOLD"
+    f.sim.params["FLTMODE3"] = float(sim_mod.MODES["STABILIZE"])
+    f.sim.rc_mode_pwm = sim_mod.SWITCH_PWM[2]       # the pilot flips to position 3...
+    f.sim.force_mode("STABILIZE")                   # ...which the FC now maps to STABILIZE
+    f.wait_state("PILOT_OVERRIDE", 5)
+    time.sleep(2.5)
+    assert f.sim.truth()["mode"] == "STABILIZE"
+    assert not [e for e in f.auto.events if e["kind"] == "override"]
+
+
+def test_preflight_rereads_the_switch_mapping(flight):
+    f = flight(_mission("waypoints"))
+    assert f.wait(lambda x: x.v.fltmodes.get(0) == "LOITER", 5)
+    f.sim.params["FLTMODE1"] = float(sim_mod.MODES["POSHOLD"])
+    f.start()
+    f.wait_state("TAKEOFF", 15)
+    assert f.v.fltmodes[0] == "POSHOLD"
+
+
+@pytest.mark.parametrize("muted, check", [("att", "attitude"), ("ekf", "ekf"), ("rc", "mode_switch"),
+                                          ("ext", "landed_state")])
+def test_preflight_needs_the_telemetry_it_depends_on(flight, muted, check):
+    """Audit P4: a stream that never arrives fails PREFLIGHT by name instead of flying without it."""
+    f = flight(_mission("waypoints", preflight_timeout_s=4))
+    f.sim.mute = {muted}
+    time.sleep(3.0)                         # what arrived while connecting has gone stale
+    f.v.tel.landed_state = 0                # ...and the landed state was never learned
+    f.start()
+    f.wait_state("PREFLIGHT", 5)
+    f.wait_state("IDLE", 15)
+    assert check in f.auto.sm.reason.split("preflight failed: ")[1].split(", ")
+    assert not f.sim.truth()["armed"]
+
+
+def test_unacknowledged_stream_requests_are_retried(flight):
+    f = flight(_mission("waypoints"))
+    f.sim.drop_acks[ml.MAV_CMD_SET_MESSAGE_INTERVAL] = 2       # both attempts for one stream
+    f.v.request_streams(["ATTITUDE"])
+    assert f.v.streams_unacked == ["ATTITUDE"]
+    assert f.wait(lambda x: x.v.streams_unacked == [], 10)     # the heartbeat loop asked again
 
 
 def test_gps_glitch_lands(flight):

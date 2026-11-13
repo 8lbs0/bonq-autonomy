@@ -80,6 +80,7 @@ class SimVehicle:
         self.rc_mode_pwm = SWITCH_PWM[0]
         self.deny_modes: set[str] = set()       # fault injection: refuse these modes (e.g. RTL without home)
         self.drop_acks: dict[int, int] = {}     # fault injection: command id -> number of ACKs to swallow
+        self.mute: set[str] = set()             # fault injection: streams not sent ("att", "ekf", "rc", "ext", ...)
         self.battery = 100.0
         self.drain = battery_drain_pct_min / 60.0
         self.gps_fix, self.sats = 3, 14
@@ -171,6 +172,8 @@ class SimVehicle:
             time.sleep(1.0 / self.rate_hz)
 
     def _due(self, name: str, hz: float, now: float) -> bool:
+        if name in self.mute:
+            return False
         if now >= self._next.get(name, 0.0):
             self._next[name] = now + 1.0 / hz
             return True

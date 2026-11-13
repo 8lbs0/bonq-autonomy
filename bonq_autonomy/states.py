@@ -21,6 +21,7 @@ until it lands.
 from __future__ import annotations
 
 import math
+import threading
 from collections import deque
 from dataclasses import dataclass
 
@@ -215,6 +216,11 @@ class Preflight(State):
         self.static = {}
         self.home_retry = Every(2.0)
         self.hold_retry = Every(2.0)
+        # Re-read the flight-mode switch mapping (it may have changed on the FC since we connected),
+        # off the tick thread: an FC that doesn't answer must not hold up the checks (audit P1 / P4).
+        self.switch_read = {"ok": None}
+        threading.Thread(target=lambda: self.switch_read.update(ok=v.read_mode_switch()),
+                         daemon=True, name="preflight-fltmode").start()
         if m.kind == "payload":  # the release must be closed before the motors start
             self.static["payload_secured"] = payload_command(ctx, release=False)
         if m.fence.polygon and m.fence.upload:
@@ -244,7 +250,14 @@ class Preflight(State):
         c["telemetry_fresh"] = now - t.t_position < 1.5
         c["disarmed"] = not t.armed
         c["gps"] = t.gps_fix >= 3 and t.sats >= m.failsafe.min_sats
-        c["ekf"] = t.ekf_ok is not False
+        # The telemetry the flight depends on must actually be arriving (audit P4): no ATTITUDE = no
+        # ground fixes and a search spin that never completes; no EKF report = the EKF is never
+        # checked; no RC / switch mapping = the pilot's switch is never seen; landed state unknown =
+        # "flying" falls back to altitude.
+        c["attitude"] = now - t.t_attitude < 1.0
+        c["ekf"] = t.ekf_ok is True and now - t.t_ekf < 2.5
+        c["landed_state"] = t.landed_state != LANDED_UNKNOWN
+        c["mode_switch"] = bool(self.switch_read["ok"]) and v.switch_mode() is not None and now - t.t_rc < 1.5
         c["home"] = t.home is not None
         cell = t.cell_voltage(f.cells)
         c["battery_voltage"] = cell is not None and cell >= f.preflight_min_cell_v
@@ -672,21 +685,30 @@ class PilotOverride(State):
     Autonomy sends nothing until the aircraft is on the ground - except to give the pilot's (or the
     FC's) mode back when one of our own mode commands landed on top of it. That can show up a moment
     after the hand-over (a FAILSAFE retry acknowledged just after the switch flip), so it is watched
-    for RESTORE_WINDOW_S, and done at most once."""
+    for RESTORE_WINDOW_S, and done at most once.
+
+    "Landed on top of it" is only believed from a heartbeat received after the hand-over (plus
+    HB_MARGIN_S for the FC's own switch debounce). The heartbeat is 1 Hz and the switch event comes
+    0.2-0.3 s after the flip, so at the hand-over tel.mode nearly always still shows our mode: acting
+    on it sent a mode command after every plain flip, and with a switch mapping that had gone stale
+    (FLTMODEn changed after it was read) that command overwrote the pilot's real mode (audit P1)."""
     name, airborne = "PILOT_OVERRIDE", False
     RESTORE_WINDOW_S = 6.0
+    HB_MARGIN_S = 0.3
 
     def enter(self, ctx, mode="", restore=False, ours=None, **_):
         self.mode = mode
         self.switch0 = ctx.vehicle.switch_mode()
         self.ours = ours or ctx.vehicle.commanded_mode
         self.restore = bool(restore and mode and self.ours and self.ours != mode)
-        self._try_restore(ctx)
+        self.t_handover = ctx.now()
         return None
 
     def _try_restore(self, ctx):
         v = ctx.vehicle
-        if not self.restore or v.tel.mode != self.ours:
+        if not self.restore or v.tel.t_heartbeat < self.t_handover + self.HB_MARGIN_S:
+            return   # no heartbeat since the hand-over yet: what tel.mode shows predates it
+        if v.tel.mode != self.ours:
             return
         if v.switch_mode() not in (self.switch0, self.mode):
             # The pilot has moved the switch again, somewhere else: whatever it says now wins. (Reaching
@@ -695,7 +717,8 @@ class PilotOverride(State):
             self.restore = False
             return
         self.restore = False
-        ok = v.set_mode(self.mode)
+        # One attempt: a retry could land after the pilot has moved the switch again.
+        ok = v.set_mode(self.mode, retries=0)
         ctx.log("override", restored=self.mode, over=self.ours, ok=ok)
 
     def status(self, ctx):
