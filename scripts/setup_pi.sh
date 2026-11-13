@@ -46,6 +46,6 @@ echo "== git: allow pushes from the laptop to update this checkout"
 git -C "$REPO" config receive.denyCurrentBranch updateInstead
 
 ls -l /dev/ttyAMA0 || echo "!! /dev/ttyAMA0 missing: run bonq-vision/scripts/setup_pi.sh and reboot"
-"$VENV/bin/python" -c "import pymavlink, yaml; print('pymavlink', pymavlink.__version__, '| pyyaml', yaml.__version__)"
+"$VENV/bin/python" -c "import pymavlink, serial, yaml; print('pymavlink', pymavlink.__version__, '| pyserial', serial.VERSION, '| pyyaml', yaml.__version__)"
 echo "done. Bring-up check with the FC wired: bonq-auto mav"
 echo "FC parameters: load params/bonq_fc.param in Mission Planner (see the PACK-DEPENDENT notes at its top)."

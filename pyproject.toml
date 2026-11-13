@@ -8,7 +8,8 @@ version = "0.1.0"
 description = "Mission autonomy for the BONQ UAS: state machine + MAVLink link to ArduPilot (Raspberry Pi 5)"
 requires-python = ">=3.11"
 # Deliberately light: no OpenCV / NumPy. Detections arrive from bonq-vision over UDP.
-dependencies = ["pymavlink>=2.4.40", "pyyaml"]
+# pyserial: pymavlink needs it to open the flight controller over USB (/dev/ttyACM0); it is not a pymavlink dependency.
+dependencies = ["pymavlink>=2.4.40", "pyserial", "pyyaml"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
