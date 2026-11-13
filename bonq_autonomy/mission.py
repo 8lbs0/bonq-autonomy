@@ -92,6 +92,7 @@ class Failsafe:
     preflight_min_cell_v: float = 3.95  # resting voltage before takeoff: refuses a half-charged pack
     min_sats: int = 8
     max_gps_jump_m: float = 10.0      # raw GNSS moved this much more between fixes than its velocity explains = bad data
+    gnss_bad_s: float = 1.5           # no 3D fix / too few satellites / EKF glitch flag held this long -> gps_action
     action: str = "RTL"               # RTL or LAND
     gps_action: str = "LAND"          # GNSS untrustworthy: RTL needs GNSS, so land in place
 
@@ -206,6 +207,8 @@ class Mission:
             p.append("search.max_relocations must be >= 0")
         if self.target.size_tolerance <= 1:
             p.append("target.size_tolerance must be > 1 (it is a ratio: 1/x .. x)")
+        if not 0 <= self.failsafe.gnss_bad_s <= 5:
+            p.append(f"failsafe.gnss_bad_s must be 0 .. 5 s, got {self.failsafe.gnss_bad_s}")
         if not 0 <= self.failsafe.min_battery_pct < 90:
             p.append("failsafe.min_battery_pct must be 0 .. 90")
         if self.payload.method == "servo":

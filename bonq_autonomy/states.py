@@ -295,7 +295,10 @@ class Takeoff(State):
         if not v.set_mode("GUIDED"):
             return Transition("IDLE", mode_failed(ctx, "GUIDED"))
         if not v.arm():
-            return Transition("IDLE", "FC refused to arm (see FC messages)")
+            # Not acknowledged is not necessarily refused: if only the ACKs were lost the FC is armed in
+            # GUIDED with nobody flying it. We are certainly still on the ground: disarm (audit P7).
+            v.disarm()
+            return Transition("IDLE", "FC refused to arm, or did not answer (see FC messages)")
         # A lost ACK is not a refusal: whether we are climbing is decided from telemetry in tick().
         self.confirmed = v.takeoff(alt)
         self.t_cmd = ctx.now()
@@ -607,8 +610,13 @@ class ReturnHome(State):
 
     def enter(self, ctx, **_):
         self.set_timeout(ctx, 900)
-        if not ensure_mode(ctx, ctx.mission.end):
-            return Transition("FAILSAFE", mode_failed(ctx, ctx.mission.end), {"action": "LAND"})
+        end = ctx.mission.end
+        if not ensure_mode(ctx, end):
+            # LAND only on an explicit refusal (or when landing was the plan anyway). No reply is a
+            # link problem: FAILSAFE keeps trying failsafe.action, and falls back to LAND itself if the
+            # FC then refuses it. A 4.5 s link hiccup must not end in a landing in place (audit P6).
+            land = end == "LAND" or ctx.vehicle.last_mode_denied
+            return Transition("FAILSAFE", mode_failed(ctx, end), {"action": "LAND"} if land else {})
         return None
 
     def tick(self, ctx):
@@ -650,25 +658,42 @@ class Failsafe(State):
     back the pending retry usually landed RTL on top of the pilot's switch before the guard saw it
     (leaving PILOT_OVERRIDE's give-back as the only remedy). Now the guard runs between attempts.
     If the FC explicitly refuses RTL (no home, no position), LAND is tried instead - an unanswered
-    command (link down) is just retried."""
+    command (link down) is just retried.
+
+    An ACK alone is not proof: COMMAND_ACK carries only the command id, so a late ACK to an earlier
+    DO_SET_MODE (e.g. the one whose timeout caused this failsafe) could pass for ours. "Accepted"
+    needs a heartbeat after the ACK showing the mode; without one, the command is sent again (audit P5)."""
     name, airborne = "FAILSAFE", False
     MAX_REFUSALS = 2
     ATTEMPT_S = 1.0         # wait this long for each attempt's ACK (the Pi-FC UART answers in ms)
+    CONFIRM_S = 2.5         # after an ACK, wait this long for a heartbeat to show the mode (1 Hz)
 
     def enter(self, ctx, action=None, **_):
         self.action = action or ctx.mission.failsafe.action
         self.accepted = False
+        self.t_ack = None
         self.refusals = 0
         self.retry = Every(1.0)
         return None
 
     def tick(self, ctx):
-        v = ctx.vehicle
+        v, now = ctx.vehicle, ctx.now()
         if not v.tel.armed:
             return Transition("DONE", f"failsafe {self.action}: on the ground")
-        if not self.accepted and self.retry.due(ctx.now()):
-            self.accepted = v.set_mode(self.action, timeout=self.ATTEMPT_S, retries=0)
-            if not self.accepted and v.last_mode_denied:
+        if self.accepted:
+            return None
+        if self.t_ack is not None:
+            if v.tel.mode == self.action and v.tel.t_heartbeat > self.t_ack:
+                self.accepted = True
+                return None
+            if now - self.t_ack < self.CONFIRM_S:
+                return None
+            ctx.log("failsafe", unconfirmed=self.action, note="ACK not borne out by the heartbeat, re-sending")
+            self.t_ack = None
+        if self.retry.due(now):
+            if v.set_mode(self.action, timeout=self.ATTEMPT_S, retries=0):
+                self.t_ack = ctx.now()
+            elif v.last_mode_denied:
                 self.refusals += 1
                 if self.refusals >= self.MAX_REFUSALS and self.action != "LAND":
                     ctx.log("failsafe", refused=self.action, fallback="LAND")

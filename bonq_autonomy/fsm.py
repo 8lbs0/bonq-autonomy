@@ -93,6 +93,7 @@ class State:
 
     def __init__(self):
         self.t_enter = 0.0
+        self.t_ready = 0.0     # when enter() returned
         self.deadline: float | None = None
 
     def enter(self, ctx: Context, **args) -> Transition | None:
@@ -177,4 +178,8 @@ class StateMachine:
         self.history.append({"t": round(time.time(), 2), "from": prev, "to": tr.to, "reason": tr.reason})
         if self.on_transition:
             self.on_transition(prev, tr)
-        return self.state.enter(self.ctx, **tr.args)
+        nxt = self.state.enter(self.ctx, **tr.args)
+        # enter() may block on commands (arm, takeoff: seconds over a lossy link); grace periods that
+        # wait for telemetry to catch up start here, not at t_enter (audit P8).
+        self.state.t_ready = self.ctx.now()
+        return nxt

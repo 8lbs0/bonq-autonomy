@@ -15,7 +15,7 @@ from .fsm import Context, State, Transition
 from .vision import vision_age
 
 RECOVERING = {"RETURN_HOME", "LAND"}
-EXPECT_DISARM = {"RETURN_HOME", "LAND", "STRIKE"}
+EXPECT_DISARM = {"RETURN_HOME", "LAND"}
 MODE_GRACE_S = 3.0
 
 
@@ -23,6 +23,12 @@ def descending(ctx: Context, st: State) -> bool:
     """Deliberately on the way down to the ground (an RTL climb would be the wrong reaction)."""
     return (st.name == "LAND" or (st.name == "STRIKE" and getattr(st, "phase", "") == "descend")
             or (st.name == "RETURN_HOME" and ctx.mission.end == "LAND"))
+
+
+def expects_disarm(st: State) -> bool:
+    """States that end with the FC disarming on the ground. STRIKE only once LAND is descending: a
+    disarm while still lining up is a kill switch or a crash (audit P9)."""
+    return st.name in EXPECT_DISARM or (st.name == "STRIKE" and getattr(st, "phase", "") == "descend")
 
 
 def operator(ctx: Context, st: State) -> Transition | None:
@@ -81,7 +87,9 @@ def override(ctx: Context, st: State) -> Transition | None:
                           {"mode": mode, "restore": True, "ours": ours})
     if not st.airborne:
         return None
-    if not t.armed and st.name not in EXPECT_DISARM and now - st.t_enter > MODE_GRACE_S:
+    # The grace counts from the end of enter() (t_ready): TAKEOFF's arm / takeoff can block for
+    # seconds, and the 1 Hz heartbeat may still say "disarmed" right after it (audit P8).
+    if not t.armed and not expects_disarm(st) and now - max(st.t_enter, st.t_ready) > MODE_GRACE_S:
         return Transition("DONE", "disarmed in flight (kill switch, crash or FC)")
     if (v.commanded_mode and t.mode and t.mode != v.commanded_mode
             and now - v.t_mode_commanded > MODE_GRACE_S):
@@ -91,20 +99,32 @@ def override(ctx: Context, st: State) -> Transition | None:
 
 def gnss(ctx: Context, st: State) -> Transition | None:
     """Untrustworthy position (risk R-18): no 3D fix, too few satellites, an impossible jump between
-    fixes, or the EKF flagging a GPS glitch. RTL needs GNSS, so the default reaction is LAND."""
+    fixes, or the EKF flagging a GPS glitch. RTL needs GNSS, so the default reaction is LAND - which
+    can't be undone, so the conditions that are states (fix, satellites, EKF flag) must hold for
+    failsafe.gnss_bad_s first, as ArduPilot's own EKF failsafe waits ~1 s (audit P2). One 5 Hz sample
+    or one 2 Hz EKF report is not enough. A jump is an event (a position step shows in one fix
+    only), so it acts at once."""
+    t, f, now = ctx.vehicle.tel, ctx.mission.failsafe, ctx.now()
     if not st.airborne or st.name == "LAND":
+        ctx.data.pop("t_gnss_bad", None)
         return None
-    t, f = ctx.vehicle.tel, ctx.mission.failsafe
+    if t.gps_jump_m > f.max_gps_jump_m:
+        return Transition("FAILSAFE", f"GNSS position jumped {t.gps_jump_m:.0f} m between fixes",
+                          {"action": f.gps_action})
     why = None
     if t.gps_fix < 3:
         why = f"GNSS fix lost (fix type {t.gps_fix})"
     elif t.sats < max(4, f.min_sats - 3):
         why = f"only {t.sats} satellites"
-    elif t.gps_jump_m > f.max_gps_jump_m:
-        why = f"GNSS position jumped {t.gps_jump_m:.0f} m between fixes"
     elif t.ekf_ok is False:
         why = "EKF reports a bad position solution"
-    return Transition("FAILSAFE", why, {"action": f.gps_action}) if why else None
+    if why is None:
+        ctx.data.pop("t_gnss_bad", None)
+        return None
+    t0 = ctx.data.setdefault("t_gnss_bad", now)
+    if now - t0 >= f.gnss_bad_s:
+        return Transition("FAILSAFE", f"{why} for {now - t0:.1f} s", {"action": f.gps_action})
+    return None
 
 
 def geofence(ctx: Context, st: State) -> Transition | None:

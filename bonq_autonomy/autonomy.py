@@ -168,8 +168,14 @@ class Autonomy:
                 self.step()
             except Exception as e:  # never let a bug in one state stop the loop silently
                 self.event("error", error=repr(e))
-                if self.sm.state.airborne:
-                    self.sm.go(Transition("FAILSAFE", f"autonomy error: {e!r}"))
+                st = self.sm.state
+                if st.airborne:
+                    # Mid-descent the failsafe is LAND: a bug must not turn a descent into a climb (audit P10).
+                    args = {"action": "LAND"} if guards.descending(self.ctx, st) else {}
+                    try:
+                        self.sm.go(Transition("FAILSAFE", f"autonomy error: {e!r}", args))
+                    except Exception as e2:  # noqa: BLE001 - FAILSAFE's own entry failing: try again next tick
+                        self.event("error", error=f"entering FAILSAFE: {e2!r}")
             if until and until(self):
                 break
             nxt += period

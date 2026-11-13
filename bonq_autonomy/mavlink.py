@@ -246,11 +246,14 @@ class MavVehicle(Vehicle):
         if not (-90 <= lat <= 90 and -180 <= lon <= 180) or (lat == 0 and lon == 0):
             tel.gps_bad_packets += 1
             return
+        vel_now = m.vel / 100 if m.vel != 65535 else 0.0
         if self._last_raw_fix:
-            t0, lat0, lon0 = self._last_raw_fix
-            vel = max(m.vel / 100 if m.vel != 65535 else 0.0, tel.ground_speed)
+            t0, lat0, lon0, vel0 = self._last_raw_fix
+            # The speed at the previous fix counts too: after a telemetry gap while braking, the distance
+            # covered is more than "current speed x gap" and is not a jump.
+            vel = max(vel_now, vel0, tel.ground_speed)
             self._gps_jumps.append((now, max(0.0, geo.distance_m(lat0, lon0, lat, lon) - vel * (now - t0))))
-        self._last_raw_fix = (now, lat, lon)
+        self._last_raw_fix = (now, lat, lon, vel_now)
         # Report the worst step of the last couple of seconds, not just the latest one: the guard
         # runs between ticks, and a tick blocked on a command must not skip over a one-sample jump.
         while self._gps_jumps and now - self._gps_jumps[0][0] > GPS_JUMP_WINDOW_S:
